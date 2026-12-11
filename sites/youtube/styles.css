@@ -352,4 +352,6 @@ button { font-family: inherit; cursor: pointer; }
 @media (max-width: 640px) {
   .yt-search { display: none; }
   .watch-shell, .section-wrap { padding: 14px 14px 36px; }
+  .chat-box { height: 340px; }
+  .chat-input-row input { font-size: 16px; }
 }
