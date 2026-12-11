@@ -18,7 +18,7 @@ import zipfile
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import urlopen
 
 USERNAME = os.environ.get("ADMIN_USER", "admin")
@@ -1002,6 +1002,7 @@ class Handler(BaseHTTPRequestHandler):
                 custom_path = str(paths_map.get(name, "")).strip("/")
                 eff_bp = custom_path or bp
                 srv = f"{host}/{eff_bp}" if eff_bp else host
+                srv_enc = quote(srv, safe="")
                 
                 active_count = prof_sessions.get(name, 0)
                 if not prof_sessions and len(profiles) == 1 and total_live > 0:
@@ -1016,8 +1017,8 @@ class Handler(BaseHTTPRequestHandler):
                     "max_sessions": limits.get("max_sessions", 0),
                     "max_streams": limits.get("max_streams", 0),
                     "active_sessions": active_count,
-                    "link_https": f"https://t.me/webproxy?server={srv}&secret={sec}",
-                    "link_tg": f"tg://webproxy?server={srv}&secret={sec}"
+                    "link_https": f"https://t.me/webproxy?server={srv_enc}&secret={sec}",
+                    "link_tg": f"tg://webproxy?server={srv_enc}&secret={sec}"
                 })
             self.send_json(200, {"profiles": enriched, "hostname": host, "base_path": bp, "total_sessions_live": total_live})
         elif path == "/api/warp":
