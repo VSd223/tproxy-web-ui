@@ -443,8 +443,8 @@ def write_xray_config(outbound_obj):
                 "port": XRAY_TPROXY_PORT,
                 "protocol": "dokodemo-door",
                 "settings": {"network": "tcp,udp", "followRedirect": True},
-                "sniffing": {"enabled": True, "destOverride": ["http", "tls"]},
-                "streamSettings": {"sockopt": {"tproxy": "tproxy"}}
+                "sniffing": {"enabled": False},
+                "streamSettings": {"sockopt": {"tproxy": "redirect"}}
             }
         ],
         "outbounds": [
@@ -528,20 +528,21 @@ os.execv(cmd[0], cmd)
 set -e
 id mtproxy-xray >/dev/null 2>&1 || useradd --system --home /nonexistent --shell /usr/sbin/nologin mtproxy-xray
 UID_NUM=$(id -u mtproxy-xray)
-if ip rule list | grep -q "fwmark 0x1 lookup 100"; then :; else
-  ip rule add fwmark 1 table 100 2>/dev/null || true
-  ip route add local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
-fi
-iptables -t mangle -N TPROXY_XRAY 2>/dev/null || iptables -t mangle -F TPROXY_XRAY
-iptables -t mangle -A TPROXY_XRAY -d 127.0.0.0/8 -j RETURN
-iptables -t mangle -A TPROXY_XRAY -d 10.0.0.0/8 -j RETURN
-iptables -t mangle -A TPROXY_XRAY -d 172.16.0.0/12 -j RETURN
-iptables -t mangle -A TPROXY_XRAY -d 192.168.0.0/16 -j RETURN
-iptables -t mangle -A TPROXY_XRAY -p tcp -m owner --uid-owner "$UID_NUM" -j MARK --set-mark 1
-iptables -t mangle -C OUTPUT -j TPROXY_XRAY 2>/dev/null || iptables -t mangle -A OUTPUT -j TPROXY_XRAY
-iptables -t mangle -N TPROXY_XRAY_IN 2>/dev/null || iptables -t mangle -F TPROXY_XRAY_IN
-iptables -t mangle -A TPROXY_XRAY_IN -p tcp -m mark --mark 1 -j TPROXY --on-port {XRAY_TPROXY_PORT} --on-ip 127.0.0.1 --tproxy-mark 1
-iptables -t mangle -C PREROUTING -j TPROXY_XRAY_IN 2>/dev/null || iptables -t mangle -A PREROUTING -j TPROXY_XRAY_IN
+# Clean up old mangle TPROXY rules if present
+iptables -t mangle -D OUTPUT -j TPROXY_XRAY 2>/dev/null || true
+iptables -t mangle -F TPROXY_XRAY 2>/dev/null || true
+iptables -t mangle -X TPROXY_XRAY 2>/dev/null || true
+iptables -t mangle -D PREROUTING -j TPROXY_XRAY_IN 2>/dev/null || true
+iptables -t mangle -F TPROXY_XRAY_IN 2>/dev/null || true
+iptables -t mangle -X TPROXY_XRAY_IN 2>/dev/null || true
+# Use clean NAT REDIRECT by UID (no rp_filter / loopback issues)
+iptables -t nat -N TPROXY_XRAY_NAT 2>/dev/null || iptables -t nat -F TPROXY_XRAY_NAT
+iptables -t nat -A TPROXY_XRAY_NAT -d 127.0.0.0/8 -j RETURN
+iptables -t nat -A TPROXY_XRAY_NAT -d 10.0.0.0/8 -j RETURN
+iptables -t nat -A TPROXY_XRAY_NAT -d 172.16.0.0/12 -j RETURN
+iptables -t nat -A TPROXY_XRAY_NAT -d 192.168.0.0/16 -j RETURN
+iptables -t nat -A TPROXY_XRAY_NAT -p tcp -m owner --uid-owner "$UID_NUM" -j REDIRECT --to-ports {XRAY_TPROXY_PORT}
+iptables -t nat -C OUTPUT -j TPROXY_XRAY_NAT 2>/dev/null || iptables -t nat -A OUTPUT -j TPROXY_XRAY_NAT
 """
     with open("/usr/local/sbin/tproxy-xray-route", "w", encoding="utf-8") as f:
         f.write(route_script)
