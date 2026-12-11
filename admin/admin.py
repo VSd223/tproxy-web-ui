@@ -34,9 +34,9 @@ PUBLIC_DIR = "/srv/tproxy-site"
 XRAY_DIR = "/etc/xray-tproxy"
 XRAY_CONFIG_FILE = "/etc/xray-tproxy/config.json"
 XRAY_OUTBOUNDS_FILE = "/etc/tproxy-server/xray_outbounds.json"
-XRAY_SOCKS_PORT = 10808
-XRAY_HTTP_PORT = 10809
-XRAY_TPROXY_PORT = 12345
+XRAY_SOCKS_PORT = 11808
+XRAY_HTTP_PORT = 11809
+XRAY_TPROXY_PORT = 12346
 DIRECT_BACKEND = "127.0.0.1:9067"
 XRAY_BACKEND = "127.0.0.1:9068"
 
@@ -1074,13 +1074,22 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if action in ("start", "stop", "restart"):
                     if action != "stop":
+                        store = load_xray_store()
+                        active = next((x for x in store["items"] if x["id"] == store.get("active_id")), None)
+                        if active:
+                            write_xray_config(active["outbound"])
+                        elif not os.path.exists(XRAY_CONFIG_FILE):
+                            write_xray_config({"protocol": "freedom", "tag": "proxy-out"})
                         ensure_xray_services()
                     out, code = run("systemctl", action, "tproxy-xray.service")
-                    if action in ("start", "restart"):
+                    if code != 0:
+                        j_out, _ = run("journalctl", "-u", "tproxy-xray.service", "-n", "12", "--no-pager")
+                        out = (out + "\n" + j_out).strip()
+                    if code == 0 and action in ("start", "restart"):
                         run("systemctl", "enable", "tproxy-xray.service")
                         run("systemctl", action, "mtproxy-xray.service")
                         run("systemctl", "enable", "mtproxy-xray.service")
-                    else:
+                    elif action == "stop":
                         run("systemctl", "stop", "mtproxy-xray.service")
                     self.send_json(200 if code == 0 else 500, {"ok": code == 0, "details": out or f"Xray: {action}"})
                     return
