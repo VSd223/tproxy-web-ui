@@ -487,62 +487,62 @@ WantedBy=multi-user.target
     with open("/etc/systemd/system/tproxy-xray.service", "w", encoding="utf-8") as f:
         f.write(xray_svc)
 
-    # Dedicated mtproxy-xray launcher (port 9068) routed via Xray UID TPROXY
-    launcher = """#!/usr/bin/env python3
-import json, os, subprocess
-env_vars = {}
-if os.path.exists("/etc/mtproxy/mtproxy.env"):
-    with open("/etc/mtproxy/mtproxy.env", "r", encoding="utf-8") as f:
-        for line in f:
-            if "=" in line and not line.strip().startswith("#"):
-                k, v = line.strip().split("=", 1)
-                env_vars[k.strip()] = v.strip().strip("'\\\"")
-cmd = [
-    "/opt/MTProxy/objs/bin/mtproto-proxy",
-    "-u", "mtproxy-xray",
-    "-p", "8889",
-    "-H", "9068",
-    "-M", env_vars.get("MTPROXY_WORKERS", "1"),
-    "-C", env_vars.get("MTPROXY_MAX_CONNECTIONS", "4096"),
-    "--http-stats",
-]
-tag = env_vars.get("MTPROXY_TAG", "").strip().lower()
-if tag:
-    cmd.extend(["-P", tag])
+    # Dedicated mtproxy-xray launcher (port 9068) using alexbers/mtprotoproxy over Xray SOCKS5
+    if not os.path.isfile("/opt/mtprotoproxy/mtprotoproxy.py"):
+        os.makedirs("/opt/mtprotoproxy", exist_ok=True)
+        _, dl_code = run("curl", "-fsSL", "--max-time", "15", "https://raw.githubusercontent.com/alexbers/mtprotoproxy/master/mtprotoproxy.py", "-o", "/opt/mtprotoproxy/mtprotoproxy.py", timeout_sec=20)
+        if dl_code != 0:
+            run("curl", "-fsSL", "--max-time", "20", "--proxy", f"socks5h://127.0.0.1:{XRAY_SOCKS_PORT}", "https://raw.githubusercontent.com/alexbers/mtprotoproxy/master/mtprotoproxy.py", "-o", "/opt/mtprotoproxy/mtprotoproxy.py", timeout_sec=25)
+    _, cry_code = run("python3", "-c", "import cryptography")
+    if cry_code != 0:
+        run("apt-get", "install", "-y", "-qq", "python3-cryptography", timeout_sec=60)
+
+    launcher = f"""#!/usr/bin/env python3
+import json, os
+
+users = {{}}
 if os.path.exists("/etc/tproxy-server/profiles.json"):
     with open("/etc/tproxy-server/profiles.json", "r", encoding="utf-8") as f:
-        for p in json.load(f).get("profiles", []):
+        for idx, p in enumerate(json.load(f).get("profiles", [])):
             sec = str(p.get("secret", "")).strip().lower()
             if sec.startswith("dd") and len(sec) == 34:
                 sec = sec[2:]
             if len(sec) == 32:
-                cmd.extend(["-S", sec])
-cmd.extend(["--aes-pwd", "/etc/mtproxy/proxy-secret", "/etc/mtproxy/proxy-multi.conf"])
-os.execv(cmd[0], cmd)
+                uname = str(p.get("name", f"u{{idx}}")) or f"u{{idx}}"
+                users[uname] = sec
+if not users:
+    users["default"] = "00000000000000000000000000000000"
+
+cfg_path = "/etc/xray-tproxy/mtprotoproxy_config.py"
+os.makedirs("/etc/xray-tproxy", exist_ok=True)
+with open(cfg_path, "w", encoding="utf-8") as f:
+    f.write("PORT = 9068\\n")
+    f.write("LISTEN_ADDR_IPV4 = '127.0.0.1'\\n")
+    f.write("LISTEN_ADDR_IPV6 = ''\\n")
+    f.write("PREFER_IPV6 = False\\n")
+    f.write("SOCKS5_HOST = '127.0.0.1'\\n")
+    f.write(f"SOCKS5_PORT = {XRAY_SOCKS_PORT}\\n")
+    f.write("MODES = {{'classic': True, 'secure': True, 'tls': False}}\\n")
+    f.write("USERS = " + json.dumps(users) + "\\n")
+
+os.execv("/usr/bin/python3", ["/usr/bin/python3", "/opt/mtprotoproxy/mtprotoproxy.py", cfg_path])
 """
     with open("/usr/local/sbin/mtproxy-xray-launcher", "w", encoding="utf-8") as f:
         f.write(launcher)
     os.chmod("/usr/local/sbin/mtproxy-xray-launcher", 0o755)
 
-    route_script = f"""#!/bin/bash
-set -e
-id mtproxy-xray >/dev/null 2>&1 || useradd --system --home /nonexistent --shell /usr/sbin/nologin mtproxy-xray
-UID_NUM=$(id -u mtproxy-xray)
-# Clean up old mangle TPROXY rules if present
+    route_script = """#!/bin/bash
+# Clean up any legacy iptables rules from earlier versions
 iptables -t mangle -D OUTPUT -j TPROXY_XRAY 2>/dev/null || true
 iptables -t mangle -F TPROXY_XRAY 2>/dev/null || true
 iptables -t mangle -X TPROXY_XRAY 2>/dev/null || true
 iptables -t mangle -D PREROUTING -j TPROXY_XRAY_IN 2>/dev/null || true
 iptables -t mangle -F TPROXY_XRAY_IN 2>/dev/null || true
 iptables -t mangle -X TPROXY_XRAY_IN 2>/dev/null || true
-# Use clean NAT REDIRECT by UID (no rp_filter / loopback issues)
-iptables -t nat -N TPROXY_XRAY_NAT 2>/dev/null || iptables -t nat -F TPROXY_XRAY_NAT
-iptables -t nat -A TPROXY_XRAY_NAT -d 127.0.0.0/8 -j RETURN
-iptables -t nat -A TPROXY_XRAY_NAT -d 10.0.0.0/8 -j RETURN
-iptables -t nat -A TPROXY_XRAY_NAT -d 172.16.0.0/12 -j RETURN
-iptables -t nat -A TPROXY_XRAY_NAT -d 192.168.0.0/16 -j RETURN
-iptables -t nat -A TPROXY_XRAY_NAT -p tcp -m owner --uid-owner "$UID_NUM" -j REDIRECT --to-ports {XRAY_TPROXY_PORT}
-iptables -t nat -C OUTPUT -j TPROXY_XRAY_NAT 2>/dev/null || iptables -t nat -A OUTPUT -j TPROXY_XRAY_NAT
+iptables -t nat -D OUTPUT -j TPROXY_XRAY_NAT 2>/dev/null || true
+iptables -t nat -F TPROXY_XRAY_NAT 2>/dev/null || true
+iptables -t nat -X TPROXY_XRAY_NAT 2>/dev/null || true
+exit 0
 """
     with open("/usr/local/sbin/tproxy-xray-route", "w", encoding="utf-8") as f:
         f.write(route_script)
