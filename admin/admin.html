@@ -642,8 +642,13 @@ small{color:var(--text-faint);font-size:11px}
         </div>
         <div class="form-group">
           <label>Лимит одновременных устройств (max_sessions)</label>
-          <input type="number" id="clientLimit" min="0" max="64" value="1" placeholder="1 = строго одно устройство, 0 = без лимита">
-          <small>1 означает, что под этим ключом сможет работать только одно устройство.</small>
+          <input type="number" id="clientLimit" min="0" max="256" value="0" placeholder="0 = без лимита (бесконечно)">
+          <small>0 означает без ограничений (бесконечно устройств). Укажите 1+, чтобы ограничить.</small>
+        </div>
+        <div class="form-group">
+          <label>Свой путь (base_path для этого профиля)</label>
+          <input type="text" id="clientCustomPath" placeholder="Пусто = общий путь сайта (например: vip/route1)">
+          <small>Оставьте пустым для общего пути или задайте уникальный путь только для этого профиля.</small>
         </div>
         <div class="form-group"><label>Бэкенд</label><input type="text" id="clientBackend" value="127.0.0.1:9067" required></div>
         <div class="form-group">
@@ -759,7 +764,8 @@ function openAddClientModal(){
   document.getElementById("clientOrigName").value="";
   document.getElementById("clientName").value="";
   document.getElementById("clientCarrier").value="websocket-lanes";
-  document.getElementById("clientLimit").value="1";
+  document.getElementById("clientLimit").value="0";
+  document.getElementById("clientCustomPath").value="";
   document.getElementById("clientBackend").value="127.0.0.1:9067";
   document.getElementById("clientSubmitBtn").textContent="Добавить";
   generateRandomSecret(true);
@@ -771,8 +777,9 @@ function openEditClientModal(pJson){
   document.getElementById("clientModalTitle").textContent=`Редактировать: ${p.name}`;
   document.getElementById("clientOrigName").value=p.name;
   document.getElementById("clientName").value=p.name;
-  document.getElementById("clientCarrier").value=p.carrier_mode||"https";
+  document.getElementById("clientCarrier").value=p.carrier_mode||"websocket-lanes";
   document.getElementById("clientLimit").value=p.max_sessions||0;
+  document.getElementById("clientCustomPath").value=p.custom_path||"";
   document.getElementById("clientBackend").value=p.backend||"127.0.0.1:9067";
   document.getElementById("clientSecret").value=p.secret||"";
   document.getElementById("clientSubmitBtn").textContent="Сохранить изменения";
@@ -784,12 +791,13 @@ async function submitClientForm(){
   const name=document.getElementById("clientName").value.trim();
   const carrier=document.getElementById("clientCarrier").value;
   const backend=document.getElementById("clientBackend").value.trim();
+  const custom_path=document.getElementById("clientCustomPath").value.trim();
   const max_sessions=parseInt(document.getElementById("clientLimit").value||"0");
   let secret=document.getElementById("clientSecret").value.trim().toLowerCase();
   if (!name) return showToast("Укажите имя устройства");
   if (!secret){ generateRandomSecret(true); secret=document.getElementById("clientSecret").value; }
   const endpoint = origName ? "api/profiles/edit" : "api/profiles/add";
-  const payload = { orig_name: origName, name, carrier_mode: carrier, backend, secret, max_sessions };
+  const payload = { orig_name: origName, name, carrier_mode: carrier, backend, secret, max_sessions, custom_path };
   try{
     await api(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
     closeModal("clientModal");
@@ -1121,25 +1129,35 @@ async function loadXray(){
 
     renderXrayOutboundsTable();
 
-    const activeItem = (xrayCache.store.items || []).find(x => x.id === xrayCache.store.active_id);
-    const activeLabel = activeItem ? activeItem.name : "Xray (9068)";
+    const items = xrayCache.store.items || [];
     const rBody = document.getElementById("xrayRoutingTableBody");
     const profs = data.profiles || [];
     if (!profs.length) {
       rBody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-faint);">Нет профилей устройств.</td></tr>`;
     } else {
-      rBody.innerHTML = profs.map((p, idx) => `<tr>
-        <td style="color:var(--text-faint);">${idx + 1}</td>
-        <td>
-          <label class="ui-switch">
-            <input type="checkbox" class="xray-prof-chk" value="${escapeHtml(p.name)}" ${p.via_xray ? "checked" : ""}>
-            <span class="ui-slider"></span>
-          </label>
-        </td>
-        <td><strong style="color:#fff;">${escapeHtml(p.name)}</strong></td>
-        <td><span class="badge badge-info">${escapeHtml(p.carrier_mode)}</span></td>
-        <td><span class="badge ${p.via_xray ? "badge-success" : "badge-neutral"}">${p.via_xray ? escapeHtml(activeLabel) : "Прямой (9067)"}</span></td>
-      </tr>`).join("");
+      rBody.innerHTML = profs.map((p, idx) => {
+        const curOb = p.via_xray ? (p.outbound_id || xrayCache.store.active_id || "active") : "direct";
+        const opts = [
+          `<option value="direct" ${curOb === "direct" ? "selected" : ""}>Прямой (9067)</option>`,
+          ...items.map(it => `<option value="${escapeHtml(it.id)}" ${curOb === it.id ? "selected" : ""}>${escapeHtml(it.name)} (${escapeHtml(it.protocol)})</option>`)
+        ].join("");
+        return `<tr>
+          <td style="color:var(--text-faint);">${idx + 1}</td>
+          <td>
+            <label class="ui-switch">
+              <input type="checkbox" class="xray-prof-chk" data-prof="${escapeHtml(p.name)}" ${p.via_xray ? "checked" : ""} onchange="syncRouteRow(this)">
+              <span class="ui-slider"></span>
+            </label>
+          </td>
+          <td><strong style="color:#fff;">${escapeHtml(p.name)}</strong></td>
+          <td><span class="badge badge-info">${escapeHtml(p.carrier_mode)}</span></td>
+          <td>
+            <select class="xray-route-sel" data-prof="${escapeHtml(p.name)}" onchange="syncRouteSelect(this)" style="min-width:170px;padding:6px 10px;">
+              ${opts}
+            </select>
+          </td>
+        </tr>`;
+      }).join("");
     }
   }catch(err){ showToast("Ошибка Xray: " + err.message); }
 }
@@ -1270,11 +1288,32 @@ async function xrayAction(action){
   }
 }
 
+function syncRouteRow(chk){
+  const prof = chk.getAttribute("data-prof");
+  const sel = document.querySelector(`.xray-route-sel[data-prof="${CSS.escape(prof)}"]`);
+  if (!sel) return;
+  if (chk.checked && sel.value === "direct") {
+    const firstOb = (xrayCache.store.items || [])[0];
+    sel.value = xrayCache.store.active_id || (firstOb ? firstOb.id : "active");
+  } else if (!chk.checked) {
+    sel.value = "direct";
+  }
+}
+
+function syncRouteSelect(sel){
+  const prof = sel.getAttribute("data-prof");
+  const chk = document.querySelector(`.xray-prof-chk[data-prof="${CSS.escape(prof)}"]`);
+  if (chk) chk.checked = (sel.value !== "direct");
+}
+
 async function applyXrayRouting(){
-  const selected = Array.from(document.querySelectorAll(".xray-prof-chk:checked")).map(el => el.value);
+  const routes = {};
+  document.querySelectorAll(".xray-route-sel").forEach(sel => {
+    routes[sel.getAttribute("data-prof")] = sel.value;
+  });
   try{
-    await api("api/xray/route", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({profiles: selected}) });
-    showToast("Маршрутизация прокси обновлена");
+    await api("api/xray/route", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({routes}) });
+    showToast("Маршрутизация прокси сохранена");
     await Promise.all([loadXray(), loadProfiles()]);
   }catch(err){ showToast("Ошибка: " + err.message); }
 }

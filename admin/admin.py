@@ -37,11 +37,15 @@ PUBLIC_DIR = "/srv/tproxy-site"
 XRAY_DIR = "/etc/xray-tproxy"
 XRAY_CONFIG_FILE = "/etc/xray-tproxy/config.json"
 XRAY_OUTBOUNDS_FILE = "/etc/tproxy-server/xray_outbounds.json"
+XRAY_ROUTING_FILE = "/etc/tproxy-server/xray_routing.json"
+PROFILE_PATHS_FILE = "/etc/tproxy-server/profile_paths.json"
 XRAY_SOCKS_PORT = 11808
 XRAY_HTTP_PORT = 11809
 XRAY_TPROXY_PORT = 12346
+XRAY_MULTI_SOCKS_BASE = 11810
 DIRECT_BACKEND = "127.0.0.1:9067"
 XRAY_BACKEND = "127.0.0.1:9068"
+XRAY_MTPROXY_BASE_PORT = 9068
 
 SEARCH_PRESET_DIRS = [
     "/opt/tproxy-sites",
@@ -617,50 +621,89 @@ def normalize_xray_outbound(raw_data):
     return ob, proto, label
 
 
+def load_json_dict(path):
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+    return {}
+
+
+def save_json_dict(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    return data
+
+
+def sync_nginx_profile_paths(paths_map):
+    # Add/update Nginx location rewrites for per-profile custom paths if Nginx config exists
+    conf_dir = "/etc/nginx/sites-enabled"
+    if not os.path.isdir(conf_dir):
+        return
+    global_bp = get_base_path()
+    target_prefix = f"/{global_bp}" if global_bp else ""
+    snippet_path = "/etc/nginx/tproxy-custom-paths.conf"
+    lines = ["# Auto-generated per-profile paths"]
+    for prof_name, raw_p in paths_map.items():
+        cp = str(raw_p or "").strip().strip("/")
+        if not cp or cp == global_bp or any(c in cp for c in (" ", ";", "{", "}", "\\", "$")):
+            continue
+        lines.append(f"location ^~ /{cp}/ {{ rewrite ^/{cp}/(.*)$ {target_prefix}/$1 break; proxy_pass http://127.0.0.1:8082; proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection \"upgrade\"; proxy_set_header Host $host; }}")
+    try:
+        with open(snippet_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        for fn in os.listdir(conf_dir):
+            fp = os.path.join(conf_dir, fn)
+            if os.path.isfile(fp) and "tproxy-" in fn:
+                txt = open(fp, "r", encoding="utf-8").read()
+                if "tproxy-custom-paths.conf" not in txt and "server_name" in txt:
+                    txt = txt.replace("location ", "include /etc/nginx/tproxy-custom-paths.conf;\n    location ", 1)
+                    open(fp, "w", encoding="utf-8").write(txt)
+        _, code = run("nginx", "-t")
+        if code == 0:
+            run("systemctl", "reload", "nginx")
+    except Exception:
+        pass
+
+
 def write_xray_config(outbound_obj):
     os.makedirs(XRAY_DIR, exist_ok=True)
+    store = load_xray_store()
+    items = store.get("items", [])
+
+    inbounds = [
+        {"tag": "socks-in", "listen": "127.0.0.1", "port": XRAY_SOCKS_PORT, "protocol": "socks", "settings": {"auth": "noauth", "udp": True}},
+        {"tag": "http-in", "listen": "127.0.0.1", "port": XRAY_HTTP_PORT, "protocol": "http"},
+        {"tag": "tproxy-in", "listen": "127.0.0.1", "port": XRAY_TPROXY_PORT, "protocol": "dokodemo-door", "settings": {"network": "tcp,udp", "followRedirect": True}, "sniffing": {"enabled": False}, "streamSettings": {"sockopt": {"tproxy": "redirect"}}}
+    ]
+
     ob = dict(outbound_obj)
     ob["tag"] = "proxy-out"
+    outbounds = [ob, {"protocol": "freedom", "tag": "direct"}]
+    rules = [{"type": "field", "inboundTag": ["socks-in", "http-in", "tproxy-in"], "outboundTag": "proxy-out"}]
+
+    for idx, it in enumerate(items):
+        it_id = it.get("id", "")
+        if not it_id:
+            continue
+        s_tag = f"socks-{it_id}"
+        o_tag = f"out-{it_id}"
+        inbounds.append({"tag": s_tag, "listen": "127.0.0.1", "port": XRAY_MULTI_SOCKS_BASE + idx, "protocol": "socks", "settings": {"auth": "noauth", "udp": True}})
+        o_copy = dict(it.get("outbound", {}))
+        o_copy["tag"] = o_tag
+        outbounds.append(o_copy)
+        rules.append({"type": "field", "inboundTag": [s_tag], "outboundTag": o_tag})
+
     cfg = {
         "log": {"loglevel": "warning"},
-        "inbounds": [
-            {
-                "tag": "socks-in",
-                "listen": "127.0.0.1",
-                "port": XRAY_SOCKS_PORT,
-                "protocol": "socks",
-                "settings": {"auth": "noauth", "udp": True}
-            },
-            {
-                "tag": "http-in",
-                "listen": "127.0.0.1",
-                "port": XRAY_HTTP_PORT,
-                "protocol": "http"
-            },
-            {
-                "tag": "tproxy-in",
-                "listen": "127.0.0.1",
-                "port": XRAY_TPROXY_PORT,
-                "protocol": "dokodemo-door",
-                "settings": {"network": "tcp,udp", "followRedirect": True},
-                "sniffing": {"enabled": False},
-                "streamSettings": {"sockopt": {"tproxy": "redirect"}}
-            }
-        ],
-        "outbounds": [
-            ob,
-            {"protocol": "freedom", "tag": "direct"}
-        ],
-        "routing": {
-            "domainStrategy": "AsIs",
-            "rules": [
-                {
-                    "type": "field",
-                    "inboundTag": ["socks-in", "http-in", "tproxy-in"],
-                    "outboundTag": "proxy-out"
-                }
-            ]
-        }
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing": {"domainStrategy": "AsIs", "rules": rules}
     }
     with open(XRAY_CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -698,9 +741,10 @@ WantedBy=multi-user.target
         run("apt-get", "install", "-y", "-qq", "python3-cryptography", "python3-socks", timeout_sec=60)
 
     launcher = f"""#!/usr/bin/env python3
-import json, os
+import json, os, signal, subprocess, sys
 
 users = {{}}
+backend_ports = set()
 if os.path.exists("/etc/tproxy-server/profiles.json"):
     with open("/etc/tproxy-server/profiles.json", "r", encoding="utf-8") as f:
         for idx, p in enumerate(json.load(f).get("profiles", [])):
@@ -710,24 +754,76 @@ if os.path.exists("/etc/tproxy-server/profiles.json"):
             if len(sec) == 32:
                 uname = str(p.get("name", f"u{{idx}}")) or f"u{{idx}}"
                 users[uname] = sec
+            b = str(p.get("backend", ""))
+            if b.startswith("127.0.0.1:"):
+                try:
+                    bp = int(b.split(":", 1)[1])
+                    if bp >= {XRAY_MTPROXY_BASE_PORT}:
+                        backend_ports.add(bp)
+                except ValueError:
+                    pass
+
 if not users:
     users["default"] = "00000000000000000000000000000000"
+if not backend_ports:
+    backend_ports.add({XRAY_MTPROXY_BASE_PORT})
 
-cfg_path = "/etc/xray-tproxy/mtprotoproxy_config.py"
+store_items = []
+if os.path.exists("{XRAY_OUTBOUNDS_FILE}"):
+    try:
+        store_items = json.load(open("{XRAY_OUTBOUNDS_FILE}", encoding="utf-8")).get("items", [])
+    except Exception:
+        pass
+routing_map = {{}}
+if os.path.exists("{XRAY_ROUTING_FILE}"):
+    try:
+        routing_map = json.load(open("{XRAY_ROUTING_FILE}", encoding="utf-8"))
+    except Exception:
+        pass
+
+# Map backend port -> socks port
+port_to_socks = {{{XRAY_MTPROXY_BASE_PORT}: {XRAY_SOCKS_PORT}}}
+if os.path.exists("/etc/tproxy-server/profiles.json"):
+    for p in json.load(open("/etc/tproxy-server/profiles.json", encoding="utf-8")).get("profiles", []):
+        b = str(p.get("backend", ""))
+        if b.startswith("127.0.0.1:"):
+            try:
+                bp = int(b.split(":", 1)[1])
+                ob_id = routing_map.get(p.get("name", ""), "")
+                for idx, it in enumerate(store_items):
+                    if it.get("id") == ob_id:
+                        port_to_socks[bp] = {XRAY_MULTI_SOCKS_BASE} + idx
+                        break
+            except ValueError:
+                pass
+
 os.makedirs("/etc/xray-tproxy", exist_ok=True)
-with open(cfg_path, "w", encoding="utf-8") as f:
-    f.write("PORT = 9068\\n")
-    f.write("LISTEN_ADDR_IPV4 = '127.0.0.1'\\n")
-    f.write("LISTEN_ADDR_IPV6 = ''\\n")
-    f.write("PREFER_IPV6 = False\\n")
-    f.write("FAST_MODE = True\\n")
-    f.write("MASK = False\\n")
-    f.write("SOCKS5_HOST = '127.0.0.1'\\n")
-    f.write(f"SOCKS5_PORT = {XRAY_SOCKS_PORT}\\n")
-    f.write("MODES = {{'classic': True, 'secure': True, 'tls': False}}\\n")
-    f.write("USERS = " + json.dumps(users) + "\\n")
+procs = []
+for bp in sorted(backend_ports):
+    sp = port_to_socks.get(bp, {XRAY_SOCKS_PORT})
+    cfg_path = f"/etc/xray-tproxy/mtprotoproxy_{{bp}}.py"
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        f.write(f"PORT = {{bp}}\\n")
+        f.write("LISTEN_ADDR_IPV4 = '127.0.0.1'\\n")
+        f.write("LISTEN_ADDR_IPV6 = ''\\n")
+        f.write("PREFER_IPV6 = False\\n")
+        f.write("FAST_MODE = True\\n")
+        f.write("MASK = False\\n")
+        f.write("SOCKS5_HOST = '127.0.0.1'\\n")
+        f.write(f"SOCKS5_PORT = {{sp}}\\n")
+        f.write("MODES = {{'classic': True, 'secure': True, 'tls': False}}\\n")
+        f.write("USERS = " + json.dumps(users) + "\\n")
+    procs.append(subprocess.Popen(["/usr/bin/python3", "/opt/mtprotoproxy/mtprotoproxy.py", cfg_path]))
 
-os.execv("/usr/bin/python3", ["/usr/bin/python3", "/opt/mtprotoproxy/mtprotoproxy.py", cfg_path])
+def handle_sig(_s, _f):
+    for pr in procs:
+        pr.terminate()
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, handle_sig)
+signal.signal(signal.SIGINT, handle_sig)
+for pr in procs:
+    pr.wait()
 """
     with open("/usr/local/sbin/mtproxy-xray-launcher", "w", encoding="utf-8") as f:
         f.write(launcher)
@@ -893,7 +989,7 @@ class Handler(BaseHTTPRequestHandler):
             profiles = load_profiles_data()
             host = self.get_hostname()
             bp = get_base_path()
-            srv = f"{host}/{bp}" if bp else host
+            paths_map = load_json_dict(PROFILE_PATHS_FILE)
             metrics_data = read_metrics()
             prof_sessions = metrics_data.get("profile_sessions", {})
             total_live = int(metrics_data.get("values", {}).get("tproxy_sessions_live", 0))
@@ -903,6 +999,9 @@ class Handler(BaseHTTPRequestHandler):
                 sec = p.get("secret", "")
                 name = p.get("name", "")
                 limits = p.get("limits") or {}
+                custom_path = str(paths_map.get(name, "")).strip("/")
+                eff_bp = custom_path or bp
+                srv = f"{host}/{eff_bp}" if eff_bp else host
                 
                 active_count = prof_sessions.get(name, 0)
                 if not prof_sessions and len(profiles) == 1 and total_live > 0:
@@ -913,6 +1012,7 @@ class Handler(BaseHTTPRequestHandler):
                     "secret": sec,
                     "carrier_mode": p.get("carrier_mode", "https"),
                     "backend": p.get("backend", "127.0.0.1:9067"),
+                    "custom_path": custom_path,
                     "max_sessions": limits.get("max_sessions", 0),
                     "max_streams": limits.get("max_streams", 0),
                     "active_sessions": active_count,
@@ -950,13 +1050,15 @@ class Handler(BaseHTTPRequestHandler):
             store = load_xray_store()
             for it in store.get("items", []):
                 it["address"] = extract_outbound_address(it.get("outbound", {}))
+            routing_map = load_json_dict(XRAY_ROUTING_FILE)
             profs = load_profiles_data()
             prof_routes = [
                 {
                     "name": p.get("name", ""),
                     "carrier_mode": p.get("carrier_mode", "https"),
                     "backend": p.get("backend", DIRECT_BACKEND),
-                    "via_xray": p.get("backend", DIRECT_BACKEND) == XRAY_BACKEND
+                    "via_xray": str(p.get("backend", DIRECT_BACKEND)) != DIRECT_BACKEND,
+                    "outbound_id": routing_map.get(p.get("name", ""), store.get("active_id", "")) if str(p.get("backend", DIRECT_BACKEND)) != DIRECT_BACKEND else ""
                 }
                 for p in profs
             ]
@@ -1130,6 +1232,12 @@ class Handler(BaseHTTPRequestHandler):
 
                 current.append(item)
                 saved = save_profiles_data(current)
+                custom_path = str(data.get("custom_path", "")).strip().strip("/")
+                if custom_path:
+                    pmap = load_json_dict(PROFILE_PATHS_FILE)
+                    pmap[name] = custom_path
+                    save_json_dict(PROFILE_PATHS_FILE, pmap)
+                    sync_nginx_profile_paths(pmap)
                 self.send_json(200, {"ok": True, "profiles": saved})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
@@ -1168,6 +1276,17 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError(f"Профиль {orig_name} не найден")
 
                 saved = save_profiles_data(updated)
+                if "custom_path" in data:
+                    pmap = load_json_dict(PROFILE_PATHS_FILE)
+                    if orig_name != name and orig_name in pmap:
+                        pmap.pop(orig_name, None)
+                    cp = str(data.get("custom_path", "")).strip().strip("/")
+                    if cp:
+                        pmap[name] = cp
+                    else:
+                        pmap.pop(name, None)
+                    save_json_dict(PROFILE_PATHS_FILE, pmap)
+                    sync_nginx_profile_paths(pmap)
                 self.send_json(200, {"ok": True, "profiles": saved})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
@@ -1309,7 +1428,28 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 data = self.body_json()
                 profiles = load_profiles_data()
-                if "profiles" in data and isinstance(data["profiles"], list):
+                store = load_xray_store()
+                routing_map = load_json_dict(XRAY_ROUTING_FILE)
+                if "routes" in data and isinstance(data["routes"], dict):
+                    # Per-profile outbound assignment: {"default": "<outbound_id>", "1221": "direct"}
+                    ob_to_port = {}
+                    next_port = XRAY_MTPROXY_BASE_PORT
+                    for p in profiles:
+                        pname = p.get("name", "")
+                        choice = str(data["routes"].get(pname, "")).strip()
+                        if not choice or choice == "direct":
+                            p["backend"] = DIRECT_BACKEND
+                            routing_map.pop(pname, None)
+                        else:
+                            if choice == "active":
+                                choice = store.get("active_id", "")
+                            if choice not in ob_to_port:
+                                ob_to_port[choice] = next_port
+                                next_port += 1
+                            p["backend"] = f"127.0.0.1:{ob_to_port[choice]}"
+                            routing_map[pname] = choice
+                    save_json_dict(XRAY_ROUTING_FILE, routing_map)
+                elif "profiles" in data and isinstance(data["profiles"], list):
                     selected = set(str(x) for x in data["profiles"])
                     for p in profiles:
                         p["backend"] = XRAY_BACKEND if p.get("name") in selected else DIRECT_BACKEND
@@ -1324,10 +1464,16 @@ class Handler(BaseHTTPRequestHandler):
                     if not found:
                         raise ValueError(f"Профиль {prof_name} не найден")
                 saved = save_profiles_data(profiles)
-                if any(p.get("backend") == XRAY_BACKEND for p in saved) and find_xray_bin():
+                uses_xray = any(str(p.get("backend", DIRECT_BACKEND)) != DIRECT_BACKEND for p in saved)
+                if uses_xray and find_xray_bin():
+                    active = next((x for x in store.get("items", []) if x["id"] == store.get("active_id")), None)
+                    if active:
+                        write_xray_config(active["outbound"])
                     ensure_xray_services()
                     run("systemctl", "enable", "--now", "tproxy-xray.service")
+                    run("systemctl", "restart", "tproxy-xray.service")
                     run("systemctl", "enable", "--now", "mtproxy-xray.service")
+                    run("systemctl", "restart", "mtproxy-xray.service")
                 self.send_json(200, {"ok": True, "profiles": saved})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
