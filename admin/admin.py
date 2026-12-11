@@ -493,9 +493,9 @@ WantedBy=multi-user.target
         _, dl_code = run("curl", "-fsSL", "--max-time", "15", "https://raw.githubusercontent.com/alexbers/mtprotoproxy/master/mtprotoproxy.py", "-o", "/opt/mtprotoproxy/mtprotoproxy.py", timeout_sec=20)
         if dl_code != 0:
             run("curl", "-fsSL", "--max-time", "20", "--proxy", f"socks5h://127.0.0.1:{XRAY_SOCKS_PORT}", "https://raw.githubusercontent.com/alexbers/mtprotoproxy/master/mtprotoproxy.py", "-o", "/opt/mtprotoproxy/mtprotoproxy.py", timeout_sec=25)
-    _, cry_code = run("python3", "-c", "import cryptography")
+    _, cry_code = run("python3", "-c", "import cryptography, socks")
     if cry_code != 0:
-        run("apt-get", "install", "-y", "-qq", "python3-cryptography", timeout_sec=60)
+        run("apt-get", "install", "-y", "-qq", "python3-cryptography", "python3-socks", timeout_sec=60)
 
     launcher = f"""#!/usr/bin/env python3
 import json, os
