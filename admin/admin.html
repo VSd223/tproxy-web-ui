@@ -35,6 +35,17 @@ body{background:var(--bg);color:var(--text);font-size:14px;line-height:1.5;overf
 .prof-stat-row:last-child{border-bottom:none}
 .cap-bar{height:7px;background:var(--bg-input);border:1px solid var(--border);border-radius:999px;overflow:hidden}
 .cap-fill{height:100%;background:linear-gradient(90deg,var(--accent),var(--teal));border-radius:999px;transition:width .45s cubic-bezier(.16,1,.3,1)}
+.ui-switch{position:relative;display:inline-block;width:38px;height:20px;flex-shrink:0}
+.ui-switch input{opacity:0;width:0;height:0}
+.ui-slider{position:absolute;cursor:pointer;inset:0;background:#263042;border:1px solid var(--border);border-radius:999px;transition:.2s}
+.ui-slider::before{content:"";position:absolute;height:14px;width:14px;left:2px;bottom:2px;background:#cbd5e1;border-radius:50%;transition:.2s}
+.ui-switch input:checked + .ui-slider{background:var(--accent);border-color:var(--accent)}
+.ui-switch input:checked + .ui-slider::before{transform:translateX(18px);background:#fff}
+.icon-btn{width:28px;height:28px;border-radius:7px;border:1px solid var(--border);background:var(--bg-card-2);color:var(--text-dim);display:inline-grid;place-items:center;cursor:pointer;transition:.15s;font-size:13px}
+.icon-btn:hover{color:#fff;border-color:#475569;background:#252f42}
+.icon-btn.zap{background:rgba(59,130,246,.16);border-color:rgba(59,130,246,.4);color:#60a5fa}
+.icon-btn.zap:hover{background:var(--accent);color:#fff}
+.icon-btn.del:hover{background:rgba(239,68,68,.2);border-color:var(--danger);color:#fca5a5}
 @media(max-width:640px){.prof-stat-row{grid-template-columns:1fr 70px;gap:6px}.prof-stat-row .cap-bar{grid-column:1 / -1}}
 svg.icon{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
@@ -459,64 +470,109 @@ small{color:var(--text-faint);font-size:11px}
           </div>
         </div>
 
-        <!-- TAB 7: Xray Routing -->
+        <!-- TAB 7: Xray Routing (3x-ui style) -->
         <div id="xrayTab" class="tab-content" style="display:none;">
           <div class="card">
             <div class="card-header">
-              <div>
-                <h2 class="card-title"><svg class="icon"><use href="#i-shield"/></svg>Xray Outbound (исходящий прокси)</h2>
-                <p class="card-hint">Перенаправление трафика выбранных прокси-профилей через Hysteria2, VLESS, VMess, Trojan или SOCKS5.</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <button class="btn btn-primary btn-sm" onclick="openXrayModal()"><svg class="icon" style="width:14px;height:14px"><use href="#i-plus"/></svg>Исходящие</button>
+                <button class="btn btn-secondary btn-sm" onclick="testAllOutbounds()">Тестировать все</button>
+                <button class="btn btn-secondary btn-sm" id="btnXrayInstall" onclick="xrayAction('install')">Установить Xray</button>
               </div>
               <div style="display:flex;flex-wrap:wrap;gap:6px;">
-                <button class="btn btn-primary btn-sm" id="btnXrayInstall" onclick="xrayAction('install')">Установить Xray</button>
-                <button class="btn btn-success btn-sm" onclick="xrayAction('start')">Запустить</button>
-                <button class="btn btn-secondary btn-sm" onclick="xrayAction('restart')">Перезапустить</button>
-                <button class="btn btn-danger btn-sm" onclick="xrayAction('stop')">Остановить</button>
-                <button class="btn btn-secondary btn-sm" onclick="xrayAction('test')">Проверить IP</button>
+                <button class="btn btn-success btn-sm" onclick="xrayAction('start')">Старт</button>
+                <button class="btn btn-secondary btn-sm" onclick="xrayAction('restart')">Перезапуск</button>
+                <button class="btn btn-danger btn-sm" onclick="xrayAction('stop')">Стоп</button>
               </div>
             </div>
-            <div id="xrayStatusRow" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
+
+            <div id="xrayStatusRow" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px;">
               <span class="badge badge-neutral">Проверка статуса...</span>
             </div>
-            <div class="log-box" id="xrayTestBox" style="display:none;max-height:140px;margin-top:8px;"></div>
+            <div class="log-box" id="xrayTestBox" style="display:none;max-height:110px;margin-bottom:14px;"></div>
+
+            <div class="table-container">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="width:40px;">#</th>
+                    <th style="width:110px;">Действия</th>
+                    <th>Тег</th>
+                    <th>Адрес</th>
+                    <th>Страна / Выход</th>
+                    <th>До Telegram</th>
+                    <th style="text-align:right;width:90px;">Проверить</th>
+                  </tr>
+                </thead>
+                <tbody id="xrayOutboundsTableBody">
+                  <tr><td colspan="7" style="text-align:center;color:var(--text-faint);">Загрузка...</td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
 
           <div class="card">
             <div class="card-header">
               <div>
-                <h2 class="card-title"><svg class="icon"><use href="#i-devices"/></svg>Какие прокси перенаправлять через Xray</h2>
-                <p class="card-hint">Отмеченные профили будут направлять исходящий трафик через активный Xray outbound (порт 9068). Остальные — напрямую (порт 9067).</p>
+                <h2 class="card-title"><svg class="icon"><use href="#i-devices"/></svg>Маршрутизация (Прокси → Исходящий)</h2>
+                <p class="card-hint">Включите тумблер напротив профиля, чтобы его трафик шёл через активный Xray Outbound (порт 9068) вместо прямого выхода (порт 9067).</p>
               </div>
-              <button class="btn btn-success btn-sm" onclick="applyXrayRouting()">Применить маршрутизацию</button>
+              <button class="btn btn-success btn-sm" onclick="applyXrayRouting()">Сохранить маршрутизацию</button>
             </div>
-            <div id="xrayProfilesList" style="display:flex;flex-direction:column;gap:8px;"></div>
+            <div class="table-container">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="width:40px;">#</th>
+                    <th style="width:80px;">Включить</th>
+                    <th>Входящий (Профиль)</th>
+                    <th>Транспорт</th>
+                    <th>Исходящий тег</th>
+                  </tr>
+                </thead>
+                <tbody id="xrayRoutingTableBody">
+                  <tr><td colspan="5" style="text-align:center;color:var(--text-faint);">Загрузка...</td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
+        </div>
 
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title"><svg class="icon"><use href="#i-code"/></svg>Конфиги Xray Outbound (JSON)</h2>
-                <p class="card-hint">Вставьте объект outbound из вашего Xray-конфига (например, Hysteria2 с salamander или VLESS).</p>
+        <!-- MODAL: Add/Edit Xray Outbound (URI or JSON) -->
+        <div class="modal-backdrop" id="xrayOutboundModal">
+          <div class="modal" style="max-width:620px;">
+            <div class="modal-header">
+              <h3 class="modal-title" id="xrayModalTitle">Добавить Исходящий (Outbound)</h3>
+              <button onclick="closeModal('xrayOutboundModal')" class="modal-close"><svg class="icon"><use href="#i-x"/></svg></button>
+            </div>
+            <div class="modal-body">
+              <input type="hidden" id="xrayEditId">
+              <div class="form-group">
+                <label>Вставить ссылку (hysteria2://, vless://, trojan://, vmess://, socks://)</label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <input type="text" id="xrayUriInput" placeholder="vless://... или hysteria2://..." style="flex:1;min-width:220px;">
+                  <button class="btn btn-secondary btn-sm" onclick="parseXrayLink()">Конвертировать</button>
+                </div>
               </div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button class="btn btn-secondary btn-sm" onclick="fillXrayExample()">Пример Hysteria2</button>
-                <button class="btn btn-secondary btn-sm" onclick="formatXrayJson()">Форматировать</button>
+              <div class="form-group">
+                <label>Тег / Название</label>
+                <input type="text" id="xrayNameInput" placeholder="Например: FI-Hysteria2">
+              </div>
+              <div class="form-group">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                  <label style="margin:0;">JSON Outbound</label>
+                  <div style="display:flex;gap:6px;">
+                    <button class="btn btn-secondary btn-sm" onclick="fillXrayExample()">Пример</button>
+                    <button class="btn btn-secondary btn-sm" onclick="formatXrayJson()">Форматировать</button>
+                  </div>
+                </div>
+                <textarea id="xrayJsonInput" spellcheck="false" style="min-height:220px;" placeholder='{"protocol": "hysteria", "settings": {...}}'></textarea>
               </div>
             </div>
-
-            <div id="xraySavedList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:16px;"></div>
-
-            <div class="form-group">
-              <label>Название конфига (необязательно)</label>
-              <input type="text" id="xrayNameInput" placeholder="Например: EE Hysteria2 Мост">
-            </div>
-            <div class="form-group">
-              <label>JSON Outbound</label>
-              <textarea id="xrayJsonInput" spellcheck="false" style="min-height:240px;" placeholder='{"protocol": "hysteria", "settings": {...}, "streamSettings": {...}}'></textarea>
-            </div>
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-              <button class="btn btn-primary" onclick="saveXrayOutbound(true)"><svg class="icon" style="width:14px;height:14px"><use href="#i-save"/></svg>Сохранить и активировать</button>
+            <div class="modal-footer">
+              <button class="btn btn-secondary" onclick="closeModal('xrayOutboundModal')">Отмена</button>
               <button class="btn btn-secondary" onclick="saveXrayOutbound(false)">Только сохранить</button>
+              <button class="btn btn-primary" onclick="saveXrayOutbound(true)">Сохранить и активировать</button>
             </div>
           </div>
         </div>
@@ -983,16 +1039,59 @@ function drawSessionsChart(){
   ctx.fillText(last.t, Math.max(padL, last.x - 42), h - 6);
 }
 
+let xrayCache = { store: { active_id: "", items: [] }, tests: {} };
+
+function renderXrayOutboundsTable(){
+  const tbody = document.getElementById("xrayOutboundsTableBody");
+  const store = xrayCache.store || { active_id: "", items: [] };
+  if (!store.items || !store.items.length) {
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-faint);">Нет исходящих конфигов. Нажмите «+ Исходящие», чтобы вставить ссылку или JSON.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = store.items.map((item, idx) => {
+    const isAct = item.id === store.active_id;
+    const t = xrayCache.tests[item.id];
+    let exitHtml = `<span style="color:var(--text-faint);">—</span>`;
+    let latHtml = `<span style="color:var(--text-faint);">—</span>`;
+    if (t === "loading") {
+      latHtml = `<span class="badge badge-warning">Проверка…</span>`;
+    } else if (t) {
+      exitHtml = t.ip ? `<span class="badge badge-info">${escapeHtml(t.country || "?")} · ${escapeHtml(t.ip)}</span>` : `<span style="color:var(--text-faint);">—</span>`;
+      latHtml = t.tg_ok
+        ? `<span class="badge badge-success">TG OK · ${t.latency_ms} мс</span>`
+        : `<span class="badge badge-danger">TG недоступен</span>`;
+    }
+    const enc = encodeURIComponent(JSON.stringify(item));
+    return `<tr style="${isAct ? "background:rgba(59,130,246,0.06);" : ""}">
+      <td style="color:var(--text-faint);">${idx + 1}</td>
+      <td><div style="display:flex;gap:5px;align-items:center;">
+        <button class="icon-btn" title="Редактировать" onclick="openXrayModal('${enc}')">✎</button>
+        ${!isAct ? `<button class="icon-btn" title="Сделать активным" onclick="selectXrayOutbound('${escapeHtml(item.id)}')">✓</button>` : `<span class="badge badge-success" style="font-size:10.5px;padding:2px 6px;">Акт</span>`}
+        <button class="icon-btn del" title="Удалить" onclick="deleteXrayOutbound('${escapeHtml(item.id)}')">✕</button>
+      </div></td>
+      <td>
+        <div style="font-weight:600;color:#fff;">${escapeHtml(item.name)}</div>
+        <span class="badge badge-success" style="margin-top:3px;font-size:10.5px;">${escapeHtml(item.protocol)}</span>
+      </td>
+      <td><code style="background:var(--bg-input);padding:3px 7px;border-radius:6px;font-size:12px;">${escapeHtml(item.address || "—")}</code></td>
+      <td>${exitHtml}</td>
+      <td>${latHtml}</td>
+      <td style="text-align:right;"><button class="icon-btn zap" title="Проверить пинг до Telegram" onclick="testSingleOutbound('${escapeHtml(item.id)}')">⚡</button></td>
+    </tr>`;
+  }).join("");
+}
+
 async function loadXray(){
   try{
     const data = await api("api/xray");
+    xrayCache.store = data.store || { active_id: "", items: [] };
     const statusRow = document.getElementById("xrayStatusRow");
     const installBtn = document.getElementById("btnXrayInstall");
     if (installBtn) installBtn.style.display = data.installed ? "none" : "inline-flex";
 
     statusRow.innerHTML = [
       data.installed
-        ? `<span class="badge badge-success"><span class="dot"></span>${escapeHtml(data.version || "Xray-core установлен")}</span>`
+        ? `<span class="badge badge-success"><span class="dot"></span>${escapeHtml(data.version || "Xray-core")}</span>`
         : `<span class="badge badge-danger"><span class="dot"></span>Xray не установлен</span>`,
       data.xray_active
         ? `<span class="badge badge-success"><span class="dot"></span>tproxy-xray: Активен</span>`
@@ -1003,51 +1102,79 @@ async function loadXray(){
       `<span class="badge badge-info">SOCKS5: 127.0.0.1:${data.socks_port}</span>`
     ].join("");
 
-    const profBox = document.getElementById("xrayProfilesList");
+    renderXrayOutboundsTable();
+
+    const activeItem = (xrayCache.store.items || []).find(x => x.id === xrayCache.store.active_id);
+    const activeLabel = activeItem ? activeItem.name : "Xray (9068)";
+    const rBody = document.getElementById("xrayRoutingTableBody");
     const profs = data.profiles || [];
     if (!profs.length) {
-      profBox.innerHTML = `<div style="color:var(--text-faint);font-size:13px;">Нет настроенных прокси-профилей.</div>`;
+      rBody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-faint);">Нет профилей устройств.</td></tr>`;
     } else {
-      profBox.innerHTML = profs.map(p => `
-        <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;">
-          <div style="display:flex;align-items:center;gap:10px;">
-            <input type="checkbox" class="xray-prof-chk" value="${escapeHtml(p.name)}" ${p.via_xray ? "checked" : ""} style="width:16px;height:16px;accent-color:var(--accent);">
-            <strong style="color:#fff;">${escapeHtml(p.name)}</strong>
-            <span class="badge badge-info">${escapeHtml(p.carrier_mode)}</span>
-          </div>
-          <span class="badge ${p.via_xray ? "badge-success" : "badge-neutral"}">${p.via_xray ? "Через Xray (9068)" : "Прямой (9067)"}</span>
-        </label>
-      `).join("");
-    }
-
-    const store = data.store || { active_id: "", items: [] };
-    const savedBox = document.getElementById("xraySavedList");
-    if (!store.items || !store.items.length) {
-      savedBox.innerHTML = `<div style="color:var(--text-faint);font-size:13px;">Сохранённых outbound-конфигов пока нет. Вставьте JSON ниже.</div>`;
-    } else {
-      savedBox.innerHTML = store.items.map(item => {
-        const isAct = item.id === store.active_id;
-        return `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:var(--bg-input);border:1px solid ${isAct ? "var(--accent)" : "var(--border)"};border-radius:var(--radius-sm);flex-wrap:wrap;">
-          <div>
-            <strong style="color:#fff;">${escapeHtml(item.name)}</strong>
-            <span class="badge badge-info" style="margin-left:6px;">${escapeHtml(item.protocol)}</span>
-            ${isAct ? `<span class="badge badge-success" style="margin-left:6px;">Активный</span>` : ""}
-          </div>
-          <div style="display:flex;gap:6px;">
-            ${!isAct ? `<button class="btn btn-primary btn-sm" onclick="selectXrayOutbound('${escapeHtml(item.id)}')">Выбрать</button>` : ""}
-            <button class="btn btn-secondary btn-sm" onclick="loadXrayIntoEditor('${encodeURIComponent(JSON.stringify(item))}')">В редактор</button>
-            <button class="btn btn-danger btn-sm" onclick="deleteXrayOutbound('${escapeHtml(item.id)}')">Удалить</button>
-          </div>
-        </div>`;
-      }).join("");
+      rBody.innerHTML = profs.map((p, idx) => `<tr>
+        <td style="color:var(--text-faint);">${idx + 1}</td>
+        <td>
+          <label class="ui-switch">
+            <input type="checkbox" class="xray-prof-chk" value="${escapeHtml(p.name)}" ${p.via_xray ? "checked" : ""}>
+            <span class="ui-slider"></span>
+          </label>
+        </td>
+        <td><strong style="color:#fff;">${escapeHtml(p.name)}</strong></td>
+        <td><span class="badge badge-info">${escapeHtml(p.carrier_mode)}</span></td>
+        <td><span class="badge ${p.via_xray ? "badge-success" : "badge-neutral"}">${p.via_xray ? escapeHtml(activeLabel) : "Прямой (9067)"}</span></td>
+      </tr>`).join("");
     }
   }catch(err){ showToast("Ошибка Xray: " + err.message); }
 }
 
-function loadXrayIntoEditor(enc){
-  const item = JSON.parse(decodeURIComponent(enc));
-  document.getElementById("xrayNameInput").value = item.name || "";
-  document.getElementById("xrayJsonInput").value = JSON.stringify(item.outbound, null, 2);
+function openXrayModal(enc){
+  document.getElementById("xrayUriInput").value = "";
+  if (enc) {
+    const item = JSON.parse(decodeURIComponent(enc));
+    document.getElementById("xrayModalTitle").textContent = "Редактировать: " + (item.name || "");
+    document.getElementById("xrayEditId").value = item.id || "";
+    document.getElementById("xrayNameInput").value = item.name || "";
+    document.getElementById("xrayJsonInput").value = JSON.stringify(item.outbound, null, 2);
+  } else {
+    document.getElementById("xrayModalTitle").textContent = "Добавить Исходящий (Outbound)";
+    document.getElementById("xrayEditId").value = "";
+    document.getElementById("xrayNameInput").value = "";
+    document.getElementById("xrayJsonInput").value = "";
+  }
+  openModal("xrayOutboundModal");
+}
+
+async function parseXrayLink(){
+  const raw = document.getElementById("xrayUriInput").value.trim();
+  if (!raw) return showToast("Вставьте ссылку vless:// или hysteria2://");
+  try{
+    const res = await api("api/xray/parse", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({input: raw}) });
+    if (!document.getElementById("xrayNameInput").value.trim()) {
+      document.getElementById("xrayNameInput").value = res.name || "";
+    }
+    document.getElementById("xrayJsonInput").value = JSON.stringify(res.outbound, null, 2);
+    showToast("Ссылка сконвертирована (" + res.protocol + ")");
+  }catch(err){ showToast("Ошибка ссылки: " + err.message); }
+}
+
+async function testSingleOutbound(id){
+  xrayCache.tests[id] = "loading";
+  renderXrayOutboundsTable();
+  try{
+    const res = await api("api/xray/test_outbound", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id}) });
+    xrayCache.tests[id] = res;
+  }catch(err){
+    xrayCache.tests[id] = { tg_ok: false, latency_ms: 0, ip: "", country: "" };
+    showToast("Ошибка теста: " + err.message);
+  }
+  renderXrayOutboundsTable();
+}
+
+async function testAllOutbounds(){
+  const items = xrayCache.store.items || [];
+  for (const it of items) {
+    await testSingleOutbound(it.id);
+  }
 }
 
 function fillXrayExample(){
@@ -1076,15 +1203,19 @@ function formatXrayJson(){
 }
 
 async function saveXrayOutbound(activate){
+  const id = document.getElementById("xrayEditId").value.trim();
   const name = document.getElementById("xrayNameInput").value.trim();
-  const jsonTxt = document.getElementById("xrayJsonInput").value.trim();
-  if (!jsonTxt) return showToast("Вставьте JSON конфиг Xray");
+  let jsonTxt = document.getElementById("xrayJsonInput").value.trim();
+  const uriTxt = document.getElementById("xrayUriInput").value.trim();
+  if (!jsonTxt && uriTxt) jsonTxt = uriTxt;
+  if (!jsonTxt) return showToast("Вставьте ссылку или JSON конфиг");
   try{
     await api("api/xray/save", {
       method:"POST",
       headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({ name, json: jsonTxt, activate })
+      body: JSON.stringify({ id, name, json: jsonTxt, activate })
     });
+    closeModal("xrayOutboundModal");
     showToast(activate ? "Конфиг сохранён и активирован" : "Конфиг сохранён");
     loadXray();
   }catch(err){ showToast("Ошибка: " + err.message); }

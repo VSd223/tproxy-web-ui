@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Loopback admin API with dynamic admin path, persistent profiles, dd-secrets, and site presets."""
+import base64
 import hashlib
 import hmac
 import io
@@ -9,13 +10,15 @@ import random
 import re
 import secrets
 import shutil
+import socket
 import subprocess
+import tempfile
 import time
 import zipfile
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import urlopen
 
 USERNAME = os.environ.get("ADMIN_USER", "admin")
@@ -393,9 +396,206 @@ def save_xray_store(store):
     return store
 
 
+def extract_outbound_address(ob):
+    try:
+        s = ob.get("settings") or {}
+        if "address" in s and "port" in s:
+            return f"{s['address']}:{s['port']}"
+        for key in ("vnext", "servers"):
+            arr = s.get(key)
+            if isinstance(arr, list) and arr:
+                item = arr[0]
+                if "address" in item and "port" in item:
+                    return f"{item['address']}:{item['port']}"
+    except Exception:
+        pass
+    return "—"
+
+
+def parse_xray_uri(uri_str):
+    u = uri_str.strip()
+    low = u.lower()
+    if low.startswith("vmess://"):
+        b64 = u[8:].strip()
+        b64 += "=" * (-len(b64) % 4)
+        data = json.loads(base64.b64decode(b64).decode("utf-8"))
+        net = data.get("net", "tcp")
+        sec = data.get("tls", "") or "none"
+        stream = {"network": net, "security": sec}
+        if sec == "tls":
+            stream["tlsSettings"] = {"serverName": data.get("sni") or data.get("host") or data.get("add", "")}
+        if net == "ws":
+            stream["wsSettings"] = {"path": data.get("path", "/"), "headers": {"Host": data.get("host", "")}}
+        elif net == "grpc":
+            stream["grpcSettings"] = {"serviceName": data.get("path", "")}
+        ob = {
+            "protocol": "vmess",
+            "tag": data.get("ps") or f"VMess-{data.get('add', '')}",
+            "settings": {"vnext": [{"address": data["add"], "port": int(data["port"]), "users": [{"id": data["id"], "alterId": int(data.get("aid", 0)), "security": data.get("scy", "auto")}]}]},
+            "streamSettings": stream
+        }
+        return ob
+
+    parsed = urlparse(u)
+    scheme = parsed.scheme.lower()
+    qs = {k: v[0] for k, v in parse_qs(parsed.query, keep_blank_values=True).items()}
+    frag = unquote(parsed.fragment or "").strip()
+    host = parsed.hostname or ""
+    port = parsed.port or 443
+    user = unquote(parsed.username or "")
+
+    if scheme in ("hysteria2", "hy2"):
+        alpn_raw = qs.get("alpn", "h3,h2,http/1.1")
+        alpn = [x.strip() for x in alpn_raw.split(",") if x.strip()]
+        stream = {
+            "network": "hysteria",
+            "security": "tls",
+            "hysteriaSettings": {"version": 2, "auth": user, "udpIdleTimeout": 60},
+            "tlsSettings": {
+                "serverName": qs.get("sni") or host,
+                "alpn": alpn or ["h3"],
+                "fingerprint": qs.get("fp", "chrome")
+            }
+        }
+        if qs.get("insecure") in ("1", "true"):
+            stream["tlsSettings"]["allowInsecure"] = True
+        if qs.get("obfs") == "salamander" and qs.get("obfs-password"):
+            stream["finalmask"] = {"udp": [{"type": "salamander", "settings": {"password": qs["obfs-password"]}}]}
+        return {
+            "protocol": "hysteria",
+            "tag": frag or f"Hysteria2-{host}",
+            "settings": {"address": host, "port": int(port), "version": 2},
+            "streamSettings": stream
+        }
+
+    if scheme in ("vless", "trojan"):
+        net = qs.get("type", "tcp")
+        sec = qs.get("security", "tls" if scheme == "trojan" else "none")
+        stream = {"network": net, "security": sec}
+        if sec == "tls":
+            tls_s = {"serverName": qs.get("sni") or host}
+            if qs.get("fp"):
+                tls_s["fingerprint"] = qs["fp"]
+            if qs.get("alpn"):
+                tls_s["alpn"] = [x.strip() for x in qs["alpn"].split(",") if x.strip()]
+            if qs.get("allowInsecure") in ("1", "true"):
+                tls_s["allowInsecure"] = True
+            stream["tlsSettings"] = tls_s
+        elif sec == "reality":
+            stream["realitySettings"] = {
+                "serverName": qs.get("sni") or host,
+                "fingerprint": qs.get("fp", "chrome"),
+                "publicKey": qs.get("pbk", ""),
+                "shortId": qs.get("sid", ""),
+                "spiderX": qs.get("spx", "/")
+            }
+        if net == "ws":
+            ws_s = {"path": qs.get("path", "/")}
+            if qs.get("host"):
+                ws_s["headers"] = {"Host": qs["host"]}
+            stream["wsSettings"] = ws_s
+        elif net == "grpc":
+            stream["grpcSettings"] = {"serviceName": qs.get("serviceName", "")}
+        elif net == "xhttp":
+            stream["xhttpSettings"] = {"path": qs.get("path", "/"), "mode": qs.get("mode", "auto")}
+
+        if scheme == "vless":
+            u_obj = {"id": user, "encryption": qs.get("encryption", "none")}
+            if qs.get("flow"):
+                u_obj["flow"] = qs["flow"]
+            return {
+                "protocol": "vless",
+                "tag": frag or f"VLESS-{host}",
+                "settings": {"vnext": [{"address": host, "port": int(port), "users": [u_obj]}]},
+                "streamSettings": stream
+            }
+        else:
+            return {
+                "protocol": "trojan",
+                "tag": frag or f"Trojan-{host}",
+                "settings": {"servers": [{"address": host, "port": int(port), "password": user}]},
+                "streamSettings": stream
+            }
+
+    if scheme in ("socks", "socks5"):
+        srv = {"address": host, "port": int(port)}
+        if user:
+            srv["users"] = [{"user": user, "pass": unquote(parsed.password or "")}]
+        return {"protocol": "socks", "tag": frag or f"SOCKS5-{host}", "settings": {"servers": [srv]}}
+
+    raise ValueError("Неподдерживаемая ссылка. Используйте hysteria2://, vless://, trojan://, vmess://, socks:// или JSON.")
+
+
+def test_xray_outbound(outbound_obj, use_existing_port=False):
+    xray_bin = find_xray_bin()
+    if not xray_bin:
+        raise ValueError("Xray-core не установлен")
+
+    proc = None
+    tmp_cfg = None
+    socks_port = XRAY_SOCKS_PORT
+    try:
+        if not use_existing_port:
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            socks_port = s.getsockname()[1]
+            s.close()
+            ob = dict(outbound_obj)
+            ob["tag"] = "proxy-out"
+            cfg = {
+                "log": {"loglevel": "error"},
+                "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": socks_port, "protocol": "socks", "settings": {"auth": "noauth", "udp": True}}],
+                "outbounds": [ob],
+                "routing": {"rules": [{"type": "field", "inboundTag": ["socks-in"], "outboundTag": "proxy-out"}]}
+            }
+            fd, tmp_cfg = tempfile.mkstemp(prefix="xray_test_", suffix=".json")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+            proc = subprocess.Popen([xray_bin, "run", "-c", tmp_cfg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.8)
+
+        t0 = time.time()
+        tg_out, tg_code = run("curl", "-sI", "--max-time", "7", "--socks5-hostname", f"127.0.0.1:{socks_port}", "https://core.telegram.org", timeout_sec=9)
+        latency_ms = int((time.time() - t0) * 1000)
+        tg_ok = (tg_code == 0 and ("200" in tg_out or "HTTP/" in tg_out))
+
+        ip_info = {}
+        ip_out, ip_code = run("curl", "-s", "--max-time", "5", "--socks5-hostname", f"127.0.0.1:{socks_port}", "https://ipinfo.io/json", timeout_sec=7)
+        if ip_code == 0 and ip_out.startswith("{"):
+            try:
+                ip_info = json.loads(ip_out)
+            except Exception:
+                pass
+
+        return {
+            "ok": tg_ok or bool(ip_info.get("ip")),
+            "tg_ok": tg_ok,
+            "latency_ms": latency_ms,
+            "ip": ip_info.get("ip", ""),
+            "country": ip_info.get("country", ""),
+            "city": ip_info.get("city", "")
+        }
+    finally:
+        if proc:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+        if tmp_cfg and os.path.exists(tmp_cfg):
+            try:
+                os.remove(tmp_cfg)
+            except Exception:
+                pass
+
+
 def normalize_xray_outbound(raw_data):
     if isinstance(raw_data, str):
-        raw_data = json.loads(raw_data)
+        s = raw_data.strip()
+        if "://" in s and not s.startswith("{"):
+            raw_data = parse_xray_uri(s)
+        else:
+            raw_data = json.loads(s)
     if not isinstance(raw_data, dict):
         raise ValueError("Конфиг Xray должен быть JSON-объектом")
     if "outbounds" in raw_data and isinstance(raw_data["outbounds"], list) and raw_data["outbounds"]:
@@ -746,6 +946,8 @@ class Handler(BaseHTTPRequestHandler):
             _, x_code = run("systemctl", "is-active", "tproxy-xray.service")
             _, mx_code = run("systemctl", "is-active", "mtproxy-xray.service")
             store = load_xray_store()
+            for it in store.get("items", []):
+                it["address"] = extract_outbound_address(it.get("outbound", {}))
             profs = load_profiles_data()
             prof_routes = [
                 {
@@ -1125,6 +1327,27 @@ class Handler(BaseHTTPRequestHandler):
                     run("systemctl", "enable", "--now", "tproxy-xray.service")
                     run("systemctl", "enable", "--now", "mtproxy-xray.service")
                 self.send_json(200, {"ok": True, "profiles": saved})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/xray/parse":
+            try:
+                raw_txt = str(self.body_json().get("input", "")).strip()
+                ob, proto, label = normalize_xray_outbound(raw_txt)
+                self.send_json(200, {"ok": True, "protocol": proto, "name": label, "outbound": ob, "address": extract_outbound_address(ob)})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/xray/test_outbound":
+            try:
+                item_id = str(self.body_json().get("id", "")).strip()
+                store = load_xray_store()
+                item = next((x for x in store.get("items", []) if x["id"] == item_id), None)
+                if not item:
+                    raise ValueError("Outbound не найден")
+                _, x_code = run("systemctl", "is-active", "tproxy-xray.service")
+                use_existing = (x_code == 0 and item_id == store.get("active_id"))
+                res = test_xray_outbound(item["outbound"], use_existing_port=use_existing)
+                res["id"] = item_id
+                self.send_json(200, res)
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
         else:
