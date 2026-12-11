@@ -1,85 +1,87 @@
 <!DOCTYPE html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>О кошках — все самое интересное</title>
-  <meta name="description" content="Интересные факты о кошках: поведение, породы, история одомашнивания.">
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Кототека — журнал о кошках и их поведении</title>
+  <meta name="description" content="История одомашнивания кошек, физиология мурлыканья, зрение и интересные факты.">
+  <link rel="stylesheet" href="/styles.css"><link rel="icon" href="/favicon.svg" type="image/svg+xml">
 </head>
 <body>
-<header class="nav-wrap">
-  <nav class="nav">
-    <a class="brand" href="/"><img src="/assets/cats-logo.png" alt="Кошки" width="32" height="32" class="brand-img"> О кошках</a>
-    <a class="link" href="#story">История</a>
-    <a class="link" href="#facts">Факты</a>
-    <a class="link" href="/about">О сайте</a>
+<header class="cat-header">
+  <nav class="cat-nav">
+    <a class="cat-brand" href="/"><img src="/assets/cats-logo.png" alt="Кототека" width="32" height="32"> Кототека</a>
+    <div class="cat-links"><a href="#story">История</a><a href="#facts">Факты</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></div>
   </nav>
 </header>
-<main>
-  <section class="hero container">
-    <span class="badge"><span class="dot"></span>Неофициальный проект</span>
-    <h1>Всё о <span class="grad">кошках</span></h1>
-    <p class="sub">От священных египетских кошек до интернет-мемов: почему мы до сих пор покорены этими существами.</p>
-    <div class="cta-row">
-      <a class="btn primary" href="#story">Читать</a>
-      <a class="btn" href="#facts">Факты</a>
+
+<main class="wrap">
+  <section class="hero">
+    <div>
+      <h1>Десять тысяч лет рядом с человеком</h1>
+      <p>От амбаров Древнего Египта до главных звёзд интернета: почему кошки остаются самыми загадочными домашними животными.</p>
     </div>
-    <div class="stats">
-      <div class="stat glass reveal"><b>10 000</b><span>лет одомашнивания</span></div>
-      <div class="stat glass reveal"><b>600+ млн</b><span>домашних кошек в мире</span></div>
-      <div class="stat glass reveal"><b>73</b><span>признанных породы</span></div>
-      <div class="stat glass reveal"><b>№1</b><span>интернет-мемы</span></div>
+    <div class="purr-box">
+      <div style="font-weight:700;font-size:15px;">Акустика мурлыканья (25–150 Гц)</div>
+      <div style="font-size:13px;color:var(--muted);">Частота, способствующая снижению стресса</div>
+      <canvas id="purrCanvas" class="purr-wave" width="320" height="64"></canvas>
+      <button class="purr-btn" id="purrBtn" onclick="togglePurr()">Включить звук 28 Гц</button>
     </div>
   </section>
 
-  <section id="story" class="section">
-    <div class="container prose">
-      <span class="kicker">История</span>
-      <h2>От Древнего Египта до наших дней</h2>
-      <p class="lead">Кошки — одни из первых животных, которых одомашнил человек. И до сих пор остаются
-        самыми загадочными.</p>
-      <h3>Древний Египет</h3>
-      <p>В Древнем Египте кошек почитали как священных животных. Богиня Бастет изображалась с головой кошки.
-        Убийство кошки каралось смертью. Египтяне хоронили кошек в мумиях и строили им храмы.</p>
-      <h3>Средние века</h3>
-      <p>В Европе кошек считали спутницами ведьм и истребляли. Это привело к вспышке чумы — без кошек
-        крысы размножались бесконтрольно. Только в XIX веке кошки снова стали домашними животными.</p>
-      <h3>Интернет-эра</h3>
-      <p>С появлением интернета кошки стали королями контента. Grumpy Cat, Nyan Cat, Keyboard Cat —
-        миллиарды просмотров. Кошки — самая популярная тема в соцсетях.</p>
-      <div class="quote glass reveal">
-        Кошки не приружают людей. Люди приружают кошек.
-        <footer>— Терри Пратчетт</footer>
-      </div>
-    </div>
+  <section id="story" style="margin-bottom:44px;max-width:72ch;" class="reveal">
+    <h2 style="font-family:var(--font-serif);font-size:28px;margin-bottom:12px;">От степного хищника к члену семьи</h2>
+    <p style="color:var(--muted);margin-bottom:12px;">Домашняя кошка происходит от ближневосточной степной кошки (Felis lybica). Около 10 000 лет назад с развитием земледелия люди начали хранить зерно, что привлекло грызунов — а следом пришли и кошки.</p>
+    <p style="color:var(--muted);">В Древнем Египте кошек почитали как священных хранительниц дома, а сегодня в мире живёт более 600 миллионов домашних кошек 73 признанных пород.</p>
   </section>
 
-  <section id="facts" class="section">
-    <div class="container">
-      <span class="kicker">Факты</span>
-      <h2>Интересные факты о кошках</h2>
-      <div class="facts-grid">
-        <div class="fact glass reveal"><span class="ico">😴</span><h3>16 часов в день</h3><p>Кошки спят в среднем 16 часов в день. Кошки-подростки — до 20 часов.</p></div>
-        <div class="fact glass reveal"><span class="ico">👃</span><h3>Нос уникален</h3><p>Как и отпечатки пальцев, рисунок на носу кошки уникален.</p></div>
-        <div class="fact glass reveal"><span class="ico">🏃</span><h3>50 км/ч</h3><p>Гепард — самая быстрая кошка (120 км/ч). Обычная домашняя — до 50 км/ч.</p></div>
-        <div class="fact glass reveal"><span class="ico">🎵</span><h3>Мурлыканье</h3><p>Частота мурлыканья (25–150 Гц) способствует заживлению костей.</p></div>
-        <div class="fact glass reveal"><span class="ico">👁️</span><h3>Ночное зрение</h3><p>Кошки видят в темноте в 6 раз лучше человека.</p></div>
-        <div class="fact glass reveal"><span class="ico">🌍</span><h3>В Египте</h3><p>Древние египтяне хоронили кошек в мумиях и платили налог за их содержание.</p></div>
-        <div class="fact glass reveal"><span class="ico">💧</span><h3>Пресная вода</h3><p>Кошки не пьют морскую воду — только пресную. Это одна из причин, почему они не живут у моря.</p></div>
-        <div class="fact glass reveal"><span class="ico">🐈</span><h3>9 жизней</h3><p>Поговорка о 9 жизнях возникла из-за способности кошек выживать после падений с большой высоты.</p></div>
-      </div>
-    </div>
+  <section id="facts" class="facts">
+    <article class="card reveal"><h3>16 часов сна</h3><p>Кошки проводят во сне около двух третей суток, восстанавливая энергию для коротких активных рывков.</p></article>
+    <article class="card reveal"><h3>Уникальный нос</h3><p>Рисунок борозд на мочке носа каждой кошки так же индивидуален, как отпечатки пальцев у человека.</p></article>
+    <article class="card reveal"><h3>Ночное зрение</h3><p>Светоотражающий слой tapetum lucidum позволяет кошкам ориентироваться при освещении в 6 раз более слабом, чем нужно человеку.</p></article>
+    <article class="card reveal"><h3>Скорость до 50 км/ч</h3><p>Гибкий позвоночник работает как пружина, позволяя домашней кошке мгновенно ускоряться на коротких дистанциях.</p></article>
   </section>
 </main>
-<footer class="site-footer">
-  <div class="container">
-    <div class="footer-inner glass">
-      <span>Неофициальный проект.</span>
-      <nav><a href="/">Главная</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></nav>
-    </div>
-  </div>
-</footer>
+
+<footer class="cat-footer"><span>Кототека · Журнал о кошках</span><nav><a href="/">Главная</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></nav></footer>
 <script src="/script.js" defer></script>
-</body></html>
+<script>
+var audioCtx = null, osc = null, lfo = null, purring = false, phase = 0;
+var cvs = document.getElementById("purrCanvas"), ctx = cvs.getContext("2d");
+function drawWave() {
+  ctx.clearRect(0, 0, cvs.width, cvs.height);
+  ctx.beginPath();
+  ctx.strokeStyle = "#c85a17";
+  ctx.lineWidth = 2.2;
+  var amp = purring ? 20 : 4;
+  for (var x = 0; x < cvs.width; x++) {
+    var y = cvs.height / 2 + Math.sin(x * 0.08 + phase) * amp * Math.sin(x / cvs.width * Math.PI);
+    if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  phase += purring ? 0.24 : 0.04;
+  requestAnimationFrame(drawWave);
+}
+drawWave();
+
+function togglePurr() {
+  var btn = document.getElementById("purrBtn");
+  if (!purring) {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      osc = audioCtx.createOscillator();
+      var gain = audioCtx.createGain();
+      osc.type = "triangle";
+      osc.frequency.value = 28;
+      gain.gain.value = 0.14;
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.start();
+    } catch (e) {}
+    purring = true; btn.textContent = "Остановить мурлыканье";
+  } else {
+    if (osc) { try { osc.stop(); } catch(e){} osc = null; }
+    purring = false; btn.textContent = "Включить звук 28 Гц";
+  }
+}
+</script>
+</body>
+</html>

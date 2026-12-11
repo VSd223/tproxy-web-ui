@@ -1,84 +1,84 @@
 <!DOCTYPE html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>О музыке — от пещер до стриминга</title>
-  <meta name="description" content="История музыки: от первых инструментов до Spotify и стриминга.">
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zвук — История музыки, винила и синтезаторов</title>
+  <meta name="description" content="От первых граммофонов и виниловых пластинок до аналоговых синтезаторов и стриминга.">
+  <link rel="stylesheet" href="/styles.css"><link rel="icon" href="/favicon.svg" type="image/svg+xml">
 </head>
 <body>
-<header class="nav-wrap">
-  <nav class="nav">
-    <a class="brand" href="/"><img src="/assets/music-logo.png" alt="Музыка" width="32" height="32" class="brand-img"> О музыке</a>
-    <a class="link" href="#story">История</a>
-    <a class="link" href="#facts">Факты</a>
-    <a class="link" href="/about">О сайте</a>
+<header class="mus-header">
+  <nav class="mus-nav">
+    <a class="mus-brand" href="/"><img src="/assets/music-logo.png" alt="Zвук" width="30" height="30"> Zвук</a>
+    <div class="mus-links"><a href="#eras">Эпохи</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></div>
   </nav>
 </header>
-<main>
-  <section class="hero container">
-    <span class="badge"><span class="dot"></span>Неофициальный проект</span>
-    <h1>История <span class="grad">музыки</span></h1>
-    <p class="sub">От костров пещерных людей до стриминга: как звук стал языком, который понимают все.</p>
-    <div class="cta-row">
-      <a class="btn primary" href="#story">Читать</a>
-      <a class="btn" href="#facts">Факты</a>
+
+<main class="wrap">
+  <section class="hero">
+    <div>
+      <h1>От виниловой канавки до цифрового синтеза</h1>
+      <p>Как эволюционировали носители звука — от шеллачных дисков и магнитной ленты до студий в одном ноутбуке.</p>
     </div>
-    <div class="stats">
-      <div class="stat glass reveal"><b>40 000</b><span>лет первой музыки</span></div>
-      <div class="stat glass reveal"><b>97 млн</b><span>треков на Spotify</span></div>
-      <div class="stat glass reveal"><b>616</b><span>млн слушателей в месяц</span></div>
-      <div class="stat glass reveal"><b>$28.6</b><span>млрд индустрия в год</span></div>
+    <div class="deck" id="deck">
+      <div class="vinyl"></div>
+      <div class="eq-bars" id="eqBars">
+        <div class="eq-bar"></div><div class="eq-bar"></div><div class="eq-bar"></div><div class="eq-bar"></div>
+        <div class="eq-bar"></div><div class="eq-bar"></div><div class="eq-bar"></div><div class="eq-bar"></div>
+      </div>
+      <button class="play-btn" id="playBtn" onclick="toggleSynth()">Включить пластинку</button>
     </div>
   </section>
 
-  <section id="story" class="section">
-    <div class="container prose">
-      <span class="kicker">История</span>
-      <h2>От пещер до наушников</h2>
-      <p class="lead">Музыка старше языка. Первые инструменты — кости, палки и собственный голос.</p>
-      <h3>Древнейшая музыка</h3>
-      <p>Кости флейт возрастом 40 000 лет, найденные в Германии — древнейшие известные музыкальные
-        инструменты. Древние люди пели, стучали палками и использовали кости животных как свистки.</p>
-      <h3>Классическая эпоха</h3>
-      <p>Бах, Моцарт, Бетховен создали основу западной музыки. Оркестры, симфонии, оперы —
-        всё началось в Европе XVII–XVIII веков.</p>
-      <h3>Рок-н-ролл и поп-музыка</h3>
-      <p>В XX веке музыка стала массовой: Элвис Преслли, The Beatles, Майкл Джексон.
-        А в XXI веке — стриминг изменил всё: слушаем всё, когда хотим, где хотим.</p>
-      <div class="quote glass reveal">
-        Музыка — это то, что происходит между нотами.
-        <footer>— Клод Дебюсси</footer>
-      </div>
-    </div>
-  </section>
-
-  <section id="facts" class="section">
-    <div class="container">
-      <span class="kicker">Факты</span>
-      <h2>Интересные факты о музыке</h2>
-      <div class="facts-grid">
-        <div class="fact glass reveal"><span class="ico">🧠</span><h3>Мозг</h3><p>Музыка активирует 90% мозга — больше, чем любой другой стимул.</p></div>
-        <div class="fact glass reveal"><span class="ico">💓</span><h3>Сердце</h3><p>Пульс synchronizes с ритмом музыки. 60 BPM замедляет, 120+ ускоряет.</p></div>
-        <div class="fact glass reveal"><span class="ico">🐱</span><h3>Коты</h3><p>Коты предпочитают музыку в 120–150 BPM (disconnect). Classical музыку игнорируют.</p></div>
-        <div class="fact glass reveal"><span class="ico">🌙</span><h3>Бессонница</h3><p>Музыка в 60 BPM помогает заснуть за 15 минут — в 3 раза быстрее, чем без музыки.</p></div>
-        <div class="fact glass reveal"><span class="ico">🐝</span><h3>Пчёлы</h3><p>Пчёлы танцуют под музыку. 250 Hz — комфортная частота для улья.</p></div>
-        <div class="fact glass reveal"><span class="ico">🏋️</span><h3>Спорт</h3><p>Музыка при физнагрузке повышает выносливость на 15%.</p></div>
-        <div class="fact glass reveal"><span class="ico">👶</span><h3>Дети</h3><p>Дети, слушающие классику, лучше решают математические задачи.</p></div>
-        <div class="fact glass reveal"><span class="ico">🐾</span><h3>Животные</h3><p>Коровы дают больше молока под классическую музыку. Seriously.</p></div>
-      </div>
-    </div>
+  <section id="eras" class="grid-3">
+    <article class="card reveal"><span class="era">1948 · LP 33⅓</span><h3>Эпоха долгоиграющего винила</h3><p>Появление виниловых пластинок на 33 оборота позволило записывать целые альбомы до 45 минут с тёплым аналоговым звучанием.</p></article>
+    <article class="card reveal"><span class="era">1964 · Moog</span><h3>Рождение синтезаторов</h3><p>Роберт Муг и Дональд Букла создали модульные синтезаторы, открывшие путь электронной музыке, синтпопу и саунд-дизайну.</p></article>
+    <article class="card reveal"><span class="era">1982 · CD & FLAC</span><h3>Цифровая революция</h3><p>Лазерные диски, а затем формат MP3 и lossless-стриминг сделали всю мировую фонотеку доступной в кармане.</p></article>
   </section>
 </main>
-<footer class="site-footer">
-  <div class="container">
-    <div class="footer-inner glass">
-      <span>Неофициальный проект.</span>
-      <nav><a href="/">Главная</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></nav>
-    </div>
-  </div>
-</footer>
+
+<footer class="mus-footer"><span>Zвук · Музыкальный журнал</span><nav><a href="/">Главная</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></nav></footer>
 <script src="/script.js" defer></script>
-</body></html>
+<script>
+var playing = false, actx = null, timer = null, eqTimer = null;
+var notes = [220, 261.63, 329.63, 392.00, 440, 329.63, 293.66, 246.94];
+var step = 0;
+
+function playNote(freq) {
+  if (!actx) return;
+  var o = actx.createOscillator();
+  var g = actx.createGain();
+  o.type = "sine";
+  o.frequency.value = freq;
+  g.gain.setValueAtTime(0.001, actx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.1, actx.currentTime + 0.08);
+  g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + 0.75);
+  o.connect(g); g.connect(actx.destination);
+  o.start(); o.stop(actx.currentTime + 0.8);
+}
+
+function toggleSynth() {
+  var deck = document.getElementById("deck");
+  var btn = document.getElementById("playBtn");
+  var bars = document.querySelectorAll(".eq-bar");
+  if (!playing) {
+    playing = true;
+    deck.classList.add("playing");
+    btn.textContent = "Остановить пластинку";
+    try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); } catch(e) {}
+    playNote(notes[step++ % notes.length]);
+    timer = setInterval(function(){ playNote(notes[step++ % notes.length]); }, 550);
+    eqTimer = setInterval(function(){
+      bars.forEach(function(b){ b.style.height = (6 + Math.random()*26) + "px"; });
+    }, 130);
+  } else {
+    playing = false;
+    deck.classList.remove("playing");
+    btn.textContent = "Включить пластинку";
+    clearInterval(timer); clearInterval(eqTimer);
+    bars.forEach(function(b){ b.style.height = "8px"; });
+  }
+}
+</script>
+</body>
+</html>

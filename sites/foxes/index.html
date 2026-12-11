@@ -1,85 +1,76 @@
 <!DOCTYPE html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>О белых песцах — арктические красавцы</title>
-  <meta name="description" content="Белые песцы: обитание, поведение, адаптация к холоду, интересные факты.">
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Белый Песец — Арктические полевые заметки</title>
+  <meta name="description" content="Как полярная лисица выживает при −60 °C, меняет окрас по сезонам и мигрирует через льды.">
+  <link rel="stylesheet" href="/styles.css"><link rel="icon" href="/favicon.svg" type="image/svg+xml">
 </head>
 <body>
-<header class="nav-wrap">
-  <nav class="nav">
-    <a class="brand" href="/"><img src="/assets/foxes-logo.png" alt="Песцы" width="32" height="32" class="brand-img"> О белых песцах</a>
-    <a class="link" href="#story">История</a>
-    <a class="link" href="#facts">Факты</a>
-    <a class="link" href="/about">О сайте</a>
+<canvas id="snowCanvas"></canvas>
+<header class="fox-header">
+  <nav class="fox-nav">
+    <a class="fox-brand" href="/"><img src="/assets/foxes-logo.png" alt="Песец" width="30" height="30"> Арктика · Песец</a>
+    <div class="fox-links"><a href="#adapt">Адаптация</a><a href="#facts">Факты</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></div>
   </nav>
 </header>
-<main>
-  <section class="hero container">
-    <span class="badge"><span class="dot"></span>Неофициальный проект</span>
-    <h1>Белые <span class="grad">песцы</span></h1>
-    <p class="sub">Самые красивые хищники Арктики: как они выживают в минус 50 и почему их мех — идеальное накидание.</p>
-    <div class="cta-row">
-      <a class="btn primary" href="#story">Читать</a>
-      <a class="btn" href="#facts">Факты</a>
+
+<main class="wrap">
+  <section class="hero">
+    <div>
+      <h1>Полярная лисица: жизнь за полярным кругом</h1>
+      <p id="seasonDesc">Зима: белоснежный густой мех, покрывающий даже подушечки лап, делает песца невидимым на снегу при морозах до −60 °C.</p>
     </div>
-    <div class="stats">
-      <div class="stat glass reveal"><b>-50°C</b><span>комфортная температура</span></div>
-      <div class="stat glass reveal"><b>40 км/ч</b><span>скорость бега</span></div>
-      <div class="stat glass reveal"><b>6–10</b><span>лет в дикой природе</span></div>
-      <div class="stat glass reveal"><b>Арктика</b><span>место обитания</span></div>
+    <div class="season-switch">
+      <button class="s-btn active" onclick="setSeason('winter', this)">Зима (Белый мех)</button>
+      <button class="s-btn" onclick="setSeason('summer', this)">Лето (Бурый мех)</button>
     </div>
   </section>
 
-  <section id="story" class="section">
-    <div class="container prose">
-      <span class="kicker">История</span>
-      <h2>Кто такие песцы</h2>
-      <p class="lead">Белый песец (Vulpes lagopus) — небольшой хищник из семейства псовых,
-        идеально адаптированный к жизни в Арктике.</p>
-      <h3>Среда обитания</h3>
-      <p>Песцы живут в тундре и арктических регионах: от Канады и Аляски до Сибири и Шпицбергена.
-        Они — самые северные из наземных хищников. Зимой их мех становится белым (кроме «голубого»
-        морфа), летом — бурым или серым.</p>
-      <h3>Адаптация к холоду</h3>
-      <p>Мех песца — один из самых тёплых в мире. Подшёрсток плотный, воздух в нём задерживается
-        и создаёт термозащиту. Лапы покрыты густой шерстью — как天然ные сапоги. Даже при -50°C
-        песец не замерзает.</p>
-      <div class="quote glass reveal">
-        Белый песец — совершенство эволюции. Каждая деталь его тела создана для выживания
-        в самых жестоких условиях планеты.
-        <footer>— Натуральный музей Арктики</footer>
-      </div>
-    </div>
+  <section id="adapt" class="grid-2">
+    <article class="card reveal"><div class="metric">−70 °C</div><h3>Предел терморегуляции</h3><p>Песец не начинает дрожать от холода, пока температура не опустится ниже −70 °C — самый низкий порог среди всех млекопитающих.</p></article>
+    <article class="card reveal"><div class="metric">3 500 км</div><h3>Дальность миграции</h3><p>Зафиксирован переход молодой самки песца от Шпицбергена до острова Элсмир в Канаде всего за 76 дней по дрейфующим льдам.</p></article>
   </section>
 
-  <section id="facts" class="section">
-    <div class="container">
-      <span class="kicker">Факты</span>
-      <h2>Интересные факты о белых песцах</h2>
-      <div class="facts-grid">
-        <div class="fact glass reveal"><span class="ico">❄️</span><h3>Белый мех</h3><p>Зимой мех становится чисто белым — идеальная маскировка в снегу.</p></div>
-        <div class="fact glass reveal"><span class="ico">🐾</span><h3>Шерсть на лапах</h3><p>Лапы полностью покрыты шерстью — как天然ные сапоги для ходьбы по льду.</p></div>
-        <div class="fact glass reveal"><span class="ico">🏠</span><h3>Норы</h3><p>Песцы роют норы до 5 метров длиной. В одной норе может жить до 20 особей.</p></div>
-        <div class="fact glass reveal"><span class="ico">🍽️</span><h3>Запасы</h3><p>Песцы делают запасы еды — закапывают тушки леммингов и птиц в снег.</p></div>
-        <div class="fact glass reveal"><span class="ico">🌡️</span><h3>-50°C</h3><p>Комфортно чувствует себя при температуре до -50°C.</p></div>
-        <div class="fact glass reveal"><span class="ico">📸</span><h3>Фотомодели</h3><p>Белые песцы — одни из самых фотографируемых животных Арктики.</p></div>
-        <div class="fact glass reveal"><span class="ico">👶</span><h3>Детёныши</h3><p>В помёте 5–8 щенков. Мех щенков — самый ценный мех в мире.</p></div>
-        <div class="fact glass reveal"><span class="ico">🌍</span><h3>Арктика</h3><p>Обитают в Арктике по всему миру: от Канады до Шпицбергена.</p></div>
-      </div>
-    </div>
+  <section id="facts" class="grid-2">
+    <article class="card reveal"><h3>Острый слух под снегом</h3><p>Песец слышит движение лемминга под полуметровым слоем плотного снега, точно определяет точку и ныряет вертикально вниз.</p></article>
+    <article class="card reveal"><h3>Подземные города</h3><p>Сложные норы песцов в тундре передаются из поколения в поколение и могут использоваться одним семейством более 300 лет.</p></article>
   </section>
 </main>
-<footer class="site-footer">
-  <div class="container">
-    <div class="footer-inner glass">
-      <span>Неофициальный проект.</span>
-      <nav><a href="/">Главная</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></nav>
-    </div>
-  </div>
-</footer>
+
+<footer class="fox-footer"><span>Арктические заметки · Белый Песец</span><nav><a href="/">Главная</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></nav></footer>
 <script src="/script.js" defer></script>
-</body></html>
+<script>
+function setSeason(s, btn) {
+  document.querySelectorAll(".s-btn").forEach(function(b){ b.classList.remove("active"); });
+  btn.classList.add("active");
+  if (s === "summer") {
+    document.body.classList.add("summer");
+    document.getElementById("seasonDesc").textContent = "Лето: в июне мех сменяется на короткий серо-бурый, идеально сливающийся со мхом, лишайниками и каменистой тундрой.";
+  } else {
+    document.body.classList.remove("summer");
+    document.getElementById("seasonDesc").textContent = "Зима: белоснежный густой мех, покрывающий даже подушечки лап, делает песца невидимым на снегу при морозах до −60 °C.";
+  }
+}
+
+(function() {
+  var c = document.getElementById("snowCanvas"), ctx = c.getContext("2d");
+  var flakes = [];
+  function resize() { c.width = window.innerWidth; c.height = window.innerHeight; }
+  resize(); window.addEventListener("resize", resize);
+  for (var i = 0; i < 42; i++) flakes.push({ x: Math.random()*c.width, y: Math.random()*c.height, r: 1.2 + Math.random()*2.2, s: 0.4 + Math.random()*0.9 });
+  function tick() {
+    ctx.clearRect(0,0,c.width,c.height);
+    ctx.fillStyle = "rgba(148, 184, 214, 0.7)";
+    flakes.forEach(function(f){
+      f.y += f.s; f.x += Math.sin(f.y * 0.02) * 0.3;
+      if (f.y > c.height) { f.y = -4; f.x = Math.random()*c.width; }
+      ctx.beginPath(); ctx.arc(f.x, f.y, f.r, 0, Math.PI*2); ctx.fill();
+    });
+    requestAnimationFrame(tick);
+  }
+  tick();
+})();
+</script>
+</body>
+</html>

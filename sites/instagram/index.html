@@ -1,139 +1,99 @@
 <!DOCTYPE html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>История Instagram — от фильтров до глобальной платформы</title>
-  <meta name="description" content="История Instagram: от приложения для фильтров до.metamodel-платформы. Пометка экстремистская организация.">
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LENS — История визуальной культуры и Instagram</title>
+  <meta name="description" content="Как мобильная фотография, квадратные кадры и фильтры изменили визуальную культуру.">
+  <link rel="stylesheet" href="/styles.css"><link rel="icon" href="/favicon.svg" type="image/svg+xml">
 </head>
 <body>
-<header class="nav-wrap">
-  <nav class="nav">
-    <a class="brand" href="/"><img src="/assets/instagram-logo.png" alt="Instagram" width="32" height="32" class="brand-img"> История Instagram</a>
-    <a class="link" href="#story">История</a>
-    <a class="link" href="#timeline">Хронология</a>
-    <a class="link" href="#facts">Факты</a>
-    <a class="link" href="/about">О сайте</a>
+<header class="ig-header">
+  <nav class="ig-nav">
+    <a class="ig-brand" href="/"><img src="/assets/instagram-logo.png" alt="LENS" width="30" height="30"> LENS</a>
+    <div class="ig-links">
+      <a href="#gallery">Эпохи</a>
+      <a href="#essay">Очерк</a>
+      <a href="/about">О сайте</a>
+      <a href="/privacy">Приватность</a>
+    </div>
   </nav>
 </header>
-<main>
-  <section class="hero container">
-    <span class="badge"><span class="dot"></span>Неофициальный проект</span>
-    <h1>История <span class="grad">Instagram</span></h1>
-    <p class="sub">От приложения с фильтрами для айфона до мета-платформы с 2 миллиардами пользователей.
-      Одна из самых влиятельных соцсетей, признанная экстремистской на территории РФ.</p>
-    <div class="cta-row">
-      <a class="btn primary" href="#story">Читать историю</a>
-      <a class="btn" href="#timeline">Хронология</a>
-    </div>
-    <div class="stats">
-      <div class="stat glass reveal"><b>2010</b><span>год запуска</span></div>
-      <div class="stat glass reveal"><b>2 млрд</b><span>активных пользователей</span></div>
-      <div class="stat glass reveal"><b>500+</b><span>млн Stories ежедневно</span></div>
-      <div class="stat glass reveal"><b>Экстремист</b><span>признан в РФ с 2022</span></div>
-    </div>
+
+<main class="wrap">
+  <div class="stories-bar" aria-label="Истории эпох">
+    <button class="story-item" onclick="openStory('2010 · Burbn','6 октября 2010 года Кевин Систром и Майк Кригер выпустили приложение только для iPhone. За первый день зарегистрировались 25 000 человек.')"><div class="story-ring"><div class="story-inner">2010</div></div><span>Запуск</span></button>
+    <button class="story-item" onclick="openStory('2011 · Фильтры','Культовые фильтры Valencia, X-Pro II и Nashville превращали обычные снимки с ранних камер смартфонов в плёночную эстетику.')"><div class="story-ring"><div class="story-inner">1:1</div></div><span>Квадрат</span></button>
+    <button class="story-item" onclick="openStory('2012 · Сделка года','В апреле 2012 года компания была куплена за $1 миллиард при команде всего из 13 человек.')"><div class="story-ring"><div class="story-inner">$1B</div></div><span>Сделка</span></button>
+    <button class="story-item" onclick="openStory('2016 · Stories','Появление исчезающих историй на 24 часа изменило формат личных блогов и репортажей.')"><div class="story-ring"><div class="story-inner">24ч</div></div><span>Stories</span></button>
+    <button class="story-item" onclick="openStory('2020 · Reels','Короткие вертикальные видео стали главным драйвером охватов и музыкальных трендов.')"><div class="story-ring"><div class="story-inner">Reels</div></div><span>Видео</span></button>
+  </div>
+
+  <section class="hero-ed">
+    <h1>От квадратного кадра 1:1 к глобальной визуальной ленте</h1>
+    <p>История о том, как тринадцать разработчиков в Сан-Франциско превратили камеру смартфона в главный инструмент рассказывания историй.</p>
   </section>
 
-  <section id="story" class="section">
-    <div class="container prose">
-      <span class="kicker">Глава 1</span>
-      <h2>Фильтры и начало (2010–2012)</h2>
-      <p class="lead">В октябре 2010 года в App Store появилось приложение, котороеChanged how we take photos.</p>
-      <h3>Кевин Систром и Майк Кригер</h3>
-      <p>Два программиста из Стэнфорда создали приложение Burbn — попытку совместить геолокацию, чекины и
-        фотографии. Но приложение было перегруженным. Они решили сфокусироваться на одной функции:
-        фотографиях с фильтрами. Так родился Instagram — от «instant camera» и «telegram».</p>
-      <h3>Взрывной рост</h3>
-      <p>В первый день приложение скачали 25 тысяч человек. Через два месяца — миллион. К концу 2010 года
-        Instagram стал приложением года в App Store. Фильтры Clarendon, Gingham и Lo-Fi стали культовыми.</p>
-      <div class="quote glass reveal">
-        Мы не создавали соцсеть. Мы создавали способ поделиться моментом.
-        <footer>— Кевин Систром, сооснователь Instagram</footer>
+  <section id="gallery" class="photo-grid">
+    <article class="photo-card reveal">
+      <div class="photo-art" style="background:linear-gradient(135deg,#2b2118,#8f4f24);">Эпоха Полароида</div>
+      <div class="photo-body">
+        <h3>Квадратный формат</h3>
+        <p>Вдохновлённый камерами Polaroid и Kodak Instamatic формат 1:1 дисциплинировал композицию и идеально ложился в экран первого iPhone 4.</p>
       </div>
-    </div>
-  </section>
-
-  <section class="section">
-    <div class="container prose">
-      <span class="kicker">Глава 2</span>
-      <h2>Facebook и коммерция (2012–2019)</h2>
-      <h3>Покупка за миллиард</h3>
-      <p>В апреле 2012 года Facebook купил Instagram за $1 миллиард — сделка, которую тогда называли
-        безумной. Сегодня Instagram — одна из самых ценных частей мета-империи Зукерберга.</p>
-      <h3>Что появилось</h3>
-      <ul>
-        <li><strong>2012</strong> — приложение для Android, рост до 100 млн пользователей;</li>
-        <li><strong>2013</strong> — Direct (личные сообщения);</li>
-        <li><strong>2015</strong> — Stories (украдено у Snapchat);</li>
-        <li><strong>2016</strong> — прямые трансляции, IGTV;</li>
-        <li><strong>2018</strong> — Shopping, метрики для бизнеса;</li>
-        <li><strong>2019</strong> — Reels (короткие видео, конкуренция с TikTok).</li>
-      </ul>
-    </div>
-  </section>
-
-  <section class="section">
-    <div class="container prose">
-      <span class="kicker">Глава 3</span>
-      <h2>Meta и экстремизм (2021–н.в.)</h2>
-      <h3>Ребрендинг в Meta</h3>
-      <p>В октябре 2021 года Facebook Inc. сменила название на Meta Platforms. Instagram стал частью
-        мета-экосистемы наравне с Facebook, WhatsApp и Messenger.</p>
-      <h3>Признание экстремистской организацией</h3>
-      <p>В марте 2022 года, после начала специальной военной операции, Instagram был признан
-        экстремистской организацией на территории Российской Федерации. Роскомнадзор заблокировал
-        доступ к сервису. Миллионы пользователей потеряли доступ к аккаунтам, контенту и бизнесу.</p>
-      <div class="quote glass reveal">
-        <strong>⚠️ Внимание:</strong> Meta Platforms Inc. признана экстремистской организацией
-        и запрещена на территории Российской Федерации. Информация на сайте представлена
-        исключительно в информационных целях.
-        <footer>— Решение суда от 21.03.2022</footer>
+    </article>
+    <article class="photo-card reveal">
+      <div class="photo-art" style="background:linear-gradient(135deg,#1d2d44,#3e5c76);">24-часовые истории</div>
+      <div class="photo-body">
+        <h3>Живой момент</h3>
+        <p>Переход от вылизанных архивных фотографий к спонтанным вертикальным кадрам изменил всю индустрию медиа и рекламы.</p>
       </div>
-    </div>
+    </article>
+    <article class="photo-card reveal">
+      <div class="photo-art" style="background:linear-gradient(135deg,#4a154b,#b5179e);">Эра алгоритмов</div>
+      <div class="photo-body">
+        <h3>От хронологии к интересу</h3>
+        <p>Умная лента и короткие ролики вывели на первый план не количество подписчиков, а способность удержать внимание с первой секунды.</p>
+      </div>
+    </article>
   </section>
 
-  <section id="timeline" class="section">
-    <div class="container">
-      <span class="kicker">Хронология</span>
-      <h2>Главные даты</h2>
-      <div class="timeline">
-        <div class="t-item"><span class="t-dot"></span><div class="t-card glass reveal"><span class="t-year">2010</span><h3>Запуск Instagram</h3><p>6 октября — приложение появляется в App Store. 25К скачиваний в первый день.</p></div></div>
-        <div class="t-item"><span class="t-dot"></span><div class="t-card glass reveal"><span class="t-year">2012</span><h3>Покупка Facebook</h3><p>Facebook покупает Instagram за $1 млрд. Версия для Android.</p></div></div>
-        <div class="t-item"><span class="t-dot"></span><div class="t-card glass reveal"><span class="t-year">2015</span><h3>Stories</h3><p>Формат Stories, позаимствованный у Snapchat, становится хитом.</p></div></div>
-        <div class="t-item"><span class="t-dot"></span><div class="t-card glass reveal"><span class="t-year">2018</span><h3>Shopping и бизнес</h3><p>Интеграция с Shopify, метрики для бизнеса, шопинг-сторонки.</p></div></div>
-        <div class="t-item"><span class="t-dot"></span><div class="t-card glass reveal"><span class="t-year">2020</span><h3>Reels</h3><p>Короткие видео в ответ на TikTok. Взрывной рост.</p></div></div>
-        <div class="t-item"><span class="t-dot"></span><div class="t-card glass reveal"><span class="t-year">2021</span><h3>Meta</h3><p>Facebook Inc. становится Meta Platforms.</p></div></div>
-        <div class="t-item"><span class="t-dot"></span><div class="t-card glass reveal"><span class="t-year">2022</span><h3>Блокировка в РФ</h3><p>Признан экстремистской организацией. Заблокирован Роскомнадзором.</p></div></div>
-        <div class="t-item"><span class="t-dot"></span><div class="t-card glass reveal"><span class="t-year">2024</span><h3>2 млрд пользователей</h3><p>Instagram достигает 2 миллиардов активных пользователей.</p></div></div>
-      </div>
-    </div>
-  </section>
-
-  <section id="facts" class="section">
-    <div class="container">
-      <span class="kicker">Факты</span>
-      <h2>Факты об Instagram</h2>
-      <div class="facts-grid">
-        <div class="fact glass reveal"><span class="ico">📸</span><h3>Фильтры</h3><p>Clarendon — самый популярный фильтр в истории приложения.</p></div>
-        <div class="fact glass reveal"><span class="ico">💰</span><h3>$1 млрд</h3><p>Сумма покупки Facebook в 2012. Сегодня Instagram стоит сотни миллиардов.</p></div>
-        <div class="fact glass reveal"><span class="ico">🚫</span><h3>Запрещён в РФ</h3><p>Признан экстремистской организацией с марта 2022 года.</p></div>
-        <div class="fact glass reveal"><span class="ico">❤️</span><h3>Самый лайкаемый</h3><p>Фото Кайли Дженнер — более 18 миллионов лайков.</p></div>
-        <div class="fact glass reveal"><span class="ico">📱</span><h3>Только мобильный</h3><p>До 2016 года Instagram работал только на телефонах. Веб-версия появилась позже.</p></div>
-        <div class="fact glass reveal"><span class="ico">🎥</span><h3>Reels</h3><p>Короткие видео конкурируют с TikTok и стали основным источником роста.</p></div>
-      </div>
-    </div>
+  <section id="essay" class="reveal" style="max-width:68ch;">
+    <h2 style="font-family:var(--font-serif);font-size:28px;margin-bottom:12px;">Почему визуальный язык победил текст</h2>
+    <p style="color:var(--muted);margin-bottom:12px;">Мобильная фотография убрала барьер между автором и зрителем: чтобы поделиться атмосферой города, мастерской или путешествия, больше не требовался длинный пост.</p>
+    <p style="color:var(--muted);">Нажмите на кружки историй наверху страницы, чтобы пролистать ключевые моменты эволюции платформы.</p>
   </section>
 </main>
-<footer class="site-footer">
-  <div class="container">
-    <div class="disclaimer"><p>Павел Дуров<sup>*</sup></p><p><small>*внесён в перечень террористов и экстремистов Росфинмониторинга</small></p></div>
-    <div class="footer-inner glass">
-      <span>Неофициальный проект. Meta Platforms признана экстремистской организацией в РФ.</span>
-      <nav><a href="/">Главная</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></nav>
-    </div>
+
+<div class="story-modal" id="storyModal" onclick="closeStory()">
+  <div class="story-card" onclick="event.stopPropagation()">
+    <div class="story-prog"><div class="story-prog-fill" id="storyProgFill"></div></div>
+    <h3 id="storyTitle" style="font-family:var(--font-serif);font-size:22px;margin-bottom:10px;"></h3>
+    <p id="storyText" style="color:#d4d4d4;font-size:15px;line-height:1.55;margin-bottom:18px;"></p>
+    <button onclick="closeStory()" style="background:#fff;color:#111;border:none;padding:8px 16px;border-radius:8px;font-weight:600;cursor:pointer;">Закрыть</button>
   </div>
+</div>
+
+<footer class="ig-footer">
+  <span>LENS · Визуальный журнал</span>
+  <nav><a href="/">Главная</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></nav>
 </footer>
 <script src="/script.js" defer></script>
-</body></html>
+<script>
+var storyTimer = null;
+function openStory(title, text) {
+  document.getElementById("storyTitle").textContent = title;
+  document.getElementById("storyText").textContent = text;
+  document.getElementById("storyModal").classList.add("open");
+  var fill = document.getElementById("storyProgFill");
+  fill.style.transition = "none"; fill.style.width = "0%";
+  setTimeout(function(){ fill.style.transition = "width 4s linear"; fill.style.width = "100%"; }, 20);
+  clearTimeout(storyTimer);
+  storyTimer = setTimeout(closeStory, 4100);
+}
+function closeStory() {
+  clearTimeout(storyTimer);
+  document.getElementById("storyModal").classList.remove("open");
+}
+</script>
+</body>
+</html>

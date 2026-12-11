@@ -3,46 +3,27 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>О сайте</title>
+  <title>О проекте — Tube24</title>
   <link rel="stylesheet" href="/styles.css">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 </head>
 <body>
-<header class="nav-wrap">
-  <nav class="nav">
-    <a class="brand" href="/"><img src="/assets/youtube-logo.png" alt="youtube" width="32" height="32" class="brand-img"> youtube</a>
-    <a class="link" href="/#story">История</a>
-    <a class="link" href="/#timeline">Хронология</a>
-    <a class="link" href="/about">О сайте</a>
-  </nav>
+<header class="yt-header">
+  <a class="yt-brand" href="/"><img src="/assets/youtube-logo.png" alt="Tube24" width="30" height="30"><span>Tube24</span><span class="live-tag">24/7 LIVE</span></a>
+  <nav class="yt-nav-links"><a href="/">Эфир 24/7</a><a href="/about" class="active">О проекте</a><a href="/privacy">Приватность</a></nav>
 </header>
-<main>
-  <section class="page-hero container">
-    <span class="badge"><span class="dot"></span>О проекте</span>
-    <h1>О <span class="grad">сайте</span></h1>
-    <p class="sub">Неофициальный проект об истории youtube.</p>
-  </section>
-  <section class="section">
-    <div class="container prose card-pad glass reveal">
-      <h2>Что это за сайт</h2>
-      <p>Неофициальный образовательный проект. Всё основано на открытых источниках.</p>
-      <h3>Как устроен</h3>
-      <ul>
-        <li>Никаких трекеров и аналитики</li>
-        <li>Чистый HTML/CSS</li>
-        <li>Без регистрации и cookies</li>
-      </ul>
-    </div>
-  </section>
-</main>
-<footer class="site-footer">
-  <div class="container">
-    <div class="disclaimer"><p>Павел Дуров<sup>*</sup></p><p><small>*внесён в перечень террористов и экстремистов Росфинмониторинга</small></p></div>
-    <div class="footer-inner glass">
-      <span>Неофициальный проект.</span>
-      <nav><a href="/">Главная</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></nav>
-    </div>
+<main class="section-wrap" style="max-width:820px;padding-top:48px;">
+  <h1 style="font-size:32px;margin-bottom:16px;">О видеохостинге Tube24</h1>
+  <p style="color:var(--muted);margin-bottom:18px;">Tube24 — независимая стриминговая платформа с круглосуточными киноканалами (24/7), синхронизированной сеткой вещания и подборкой открытого независимого кино.</p>
+  <div class="hist-card" style="margin-bottom:16px;">
+    <h3 style="margin-bottom:8px;">Как устроен эфир 24/7</h3>
+    <p>Каждый канал работает по расписанию: плеер вычисляет текущий фильм и точную секунду показа по времени, чтобы все зрители смотрели сцену одновременно.</p>
   </div>
-</footer>
-<script src="/script.js" defer></script>
-</body></html>
+  <div class="hist-card">
+    <h3 style="margin-bottom:8px;">Открытые фильмы</h3>
+    <p>В каталоге используются лицензированные открытые короткометражные и полнометражные ленты (Blender Foundation Open Movies, Creative Commons).</p>
+  </div>
+</main>
+<footer class="yt-footer"><span>Tube24 · Видеохостинг 24/7</span><nav><a href="/">Главная</a><a href="/privacy">Приватность</a></nav></footer>
+</body>
+</html>

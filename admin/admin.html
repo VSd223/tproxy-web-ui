@@ -7,17 +7,35 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <style>
 :root{
-  --bg:#0a0d14; --bg-side:#0d1119; --bg-card:#131826; --bg-card-2:#171d2d; --bg-input:#0b0f18;
-  --border:#232a3b; --border-soft:#1a2032;
-  --accent:#6d6bf5; --accent-2:#5a58e0; --accent-glow:rgba(109,107,245,.18);
-  --teal:#2dd4bf; --success:#22c55e; --warning:#eab308; --danger:#ef4444; --info:#38bdf8;
-  --text:#e7ebf3; --text-dim:#8891a8; --text-faint:#5b6478;
+  --bg:#0b0e14; --bg-side:#0e121a; --bg-card:#131822; --bg-card-2:#19202e; --bg-input:#090c11;
+  --border:#222a38; --border-soft:#19202c;
+  --accent:#3b82f6; --accent-2:#2563eb; --accent-glow:rgba(59,130,246,.16);
+  --teal:#14b8a6; --success:#22c55e; --warning:#eab308; --danger:#ef4444; --info:#38bdf8;
+  --text:#e6ebf4; --text-dim:#8b95a9; --text-faint:#5c667a;
   --radius:12px; --radius-sm:8px;
   font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
 }
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{height:100%}
-body{background:var(--bg);color:var(--text);font-size:14px;line-height:1.5;overflow-x:hidden}
+body{background:var(--bg);color:var(--text);font-size:14px;line-height:1.5;overflow-x:hidden;font-variant-numeric:tabular-nums}
+::selection{background:rgba(59,130,246,.32);color:#fff}
+::-webkit-scrollbar{width:7px;height:7px}
+::-webkit-scrollbar-track{background:var(--bg)}
+::-webkit-scrollbar-thumb{background:#263042;border-radius:4px}
+@keyframes tabFadeIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.tab-content{animation:tabFadeIn .22s cubic-bezier(.16,1,.3,1)}
+.chart-wrap{position:relative;width:100%;height:210px;background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 12px;margin-bottom:16px}
+.chart-wrap canvas{width:100%;height:100%;display:block}
+.metrics-kv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;margin-bottom:16px}
+.metric-tile{background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px;transition:border-color .15s}
+.metric-tile:hover{border-color:#334155}
+.metric-tile-k{font-size:11.5px;color:var(--text-dim);margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.metric-tile-v{font-size:19px;font-weight:700;color:#fff;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.prof-stat-row{display:grid;grid-template-columns:150px 80px 1fr 70px;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--border-soft)}
+.prof-stat-row:last-child{border-bottom:none}
+.cap-bar{height:7px;background:var(--bg-input);border:1px solid var(--border);border-radius:999px;overflow:hidden}
+.cap-fill{height:100%;background:linear-gradient(90deg,var(--accent),var(--teal));border-radius:999px;transition:width .45s cubic-bezier(.16,1,.3,1)}
+@media(max-width:640px){.prof-stat-row{grid-template-columns:1fr 70px;gap:6px}.prof-stat-row .cap-bar{grid-column:1 / -1}}
 svg.icon{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 
@@ -209,6 +227,7 @@ small{color:var(--text-faint);font-size:11px}
         <button class="side-link" data-tab="metricsTab" onclick="switchTab('metricsTab')"><svg class="icon"><use href="#i-bars"/></svg>Метрики</button>
         <button class="side-link" data-tab="logsTab" onclick="switchTab('logsTab')"><svg class="icon"><use href="#i-file"/></svg>Логи сервера</button>
         <button class="side-link" data-tab="warpTab" onclick="switchTab('warpTab')"><svg class="icon"><use href="#i-cloud"/></svg>WARP</button>
+        <button class="side-link" data-tab="xrayTab" onclick="switchTab('xrayTab')"><svg class="icon"><use href="#i-shield"/></svg>Xray Роутинг</button>
         <button class="side-link" data-tab="configTab" onclick="switchTab('configTab')"><svg class="icon"><use href="#i-code"/></svg>JSON Конфиг</button>
       </nav>
       <div class="sidebar-foot">
@@ -362,14 +381,40 @@ small{color:var(--text-faint);font-size:11px}
           </div>
         </div>
 
-        <!-- TAB 4: Metrics -->
+        <!-- TAB 4: Metrics & Connection Stats -->
         <div id="metricsTab" class="tab-content" style="display:none;">
           <div class="card">
             <div class="card-header">
-              <h2 class="card-title"><svg class="icon"><use href="#i-bars"/></svg>Метрики релея (Prometheus)</h2>
-              <button class="btn btn-secondary btn-sm" onclick="loadMetrics()"><svg class="icon" style="width:13px;height:13px"><use href="#i-refresh"/></svg>Обновить</button>
+              <div>
+                <h2 class="card-title"><svg class="icon"><use href="#i-bars"/></svg>Статистика подключений</h2>
+                <p class="card-hint">График активных сессий в реальном времени и распределение нагрузки по устройствам.</p>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <select id="metricsPollRate" onchange="setMetricsPoll()" style="width:auto;padding:5px 10px;font-size:12px;">
+                  <option value="3000">Авто: 3 сек</option>
+                  <option value="5000" selected>Авто: 5 сек</option>
+                  <option value="10000">Авто: 10 сек</option>
+                  <option value="0">Пауза</option>
+                </select>
+                <button class="btn btn-secondary btn-sm" onclick="loadMetrics()"><svg class="icon" style="width:13px;height:13px"><use href="#i-refresh"/></svg>Обновить</button>
+              </div>
             </div>
-            <div class="log-box" id="metricsRaw">Загрузка метрик...</div>
+            <div class="chart-wrap">
+              <canvas id="sessionsChart"></canvas>
+            </div>
+            <div id="profileStatsList" style="margin-bottom:4px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title"><svg class="icon"><use href="#i-server"/></svg>Показатели релея (Prometheus)</h2>
+                <p class="card-hint" id="metricsStatusHint">Опрос локального экспортёра метрик</p>
+              </div>
+              <button class="btn btn-secondary btn-sm" onclick="toggleRawMetrics()">Сырой JSON</button>
+            </div>
+            <div class="metrics-kv-grid" id="metricsTiles"></div>
+            <div class="log-box" id="metricsRaw" style="display:none;">Загрузка метрик...</div>
           </div>
         </div>
 
@@ -414,7 +459,69 @@ small{color:var(--text-faint);font-size:11px}
           </div>
         </div>
 
-        <!-- TAB 7: JSON Config -->
+        <!-- TAB 7: Xray Routing -->
+        <div id="xrayTab" class="tab-content" style="display:none;">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title"><svg class="icon"><use href="#i-shield"/></svg>Xray Outbound (исходящий прокси)</h2>
+                <p class="card-hint">Перенаправление трафика выбранных прокси-профилей через Hysteria2, VLESS, VMess, Trojan или SOCKS5.</p>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                <button class="btn btn-primary btn-sm" id="btnXrayInstall" onclick="xrayAction('install')">Установить Xray</button>
+                <button class="btn btn-success btn-sm" onclick="xrayAction('start')">Запустить</button>
+                <button class="btn btn-secondary btn-sm" onclick="xrayAction('restart')">Перезапустить</button>
+                <button class="btn btn-danger btn-sm" onclick="xrayAction('stop')">Остановить</button>
+                <button class="btn btn-secondary btn-sm" onclick="xrayAction('test')">Проверить IP</button>
+              </div>
+            </div>
+            <div id="xrayStatusRow" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
+              <span class="badge badge-neutral">Проверка статуса...</span>
+            </div>
+            <div class="log-box" id="xrayTestBox" style="display:none;max-height:140px;margin-top:8px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title"><svg class="icon"><use href="#i-devices"/></svg>Какие прокси перенаправлять через Xray</h2>
+                <p class="card-hint">Отмеченные профили будут направлять исходящий трафик через активный Xray outbound (порт 9068). Остальные — напрямую (порт 9067).</p>
+              </div>
+              <button class="btn btn-success btn-sm" onclick="applyXrayRouting()">Применить маршрутизацию</button>
+            </div>
+            <div id="xrayProfilesList" style="display:flex;flex-direction:column;gap:8px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title"><svg class="icon"><use href="#i-code"/></svg>Конфиги Xray Outbound (JSON)</h2>
+                <p class="card-hint">Вставьте объект outbound из вашего Xray-конфига (например, Hysteria2 с salamander или VLESS).</p>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="btn btn-secondary btn-sm" onclick="fillXrayExample()">Пример Hysteria2</button>
+                <button class="btn btn-secondary btn-sm" onclick="formatXrayJson()">Форматировать</button>
+              </div>
+            </div>
+
+            <div id="xraySavedList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:16px;"></div>
+
+            <div class="form-group">
+              <label>Название конфига (необязательно)</label>
+              <input type="text" id="xrayNameInput" placeholder="Например: EE Hysteria2 Мост">
+            </div>
+            <div class="form-group">
+              <label>JSON Outbound</label>
+              <textarea id="xrayJsonInput" spellcheck="false" style="min-height:240px;" placeholder='{"protocol": "hysteria", "settings": {...}, "streamSettings": {...}}'></textarea>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button class="btn btn-primary" onclick="saveXrayOutbound(true)"><svg class="icon" style="width:14px;height:14px"><use href="#i-save"/></svg>Сохранить и активировать</button>
+              <button class="btn btn-secondary" onclick="saveXrayOutbound(false)">Только сохранить</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 8: JSON Config -->
         <div id="configTab" class="tab-content" style="display:none;">
           <div class="card">
             <div class="card-header">
@@ -435,6 +542,7 @@ small{color:var(--text-faint);font-size:11px}
     <button class="bottom-link" data-tab="metricsTab" onclick="switchTab('metricsTab')"><svg class="icon" style="width:20px;height:20px"><use href="#i-bars"/></svg>Метрики</button>
     <button class="bottom-link" data-tab="logsTab" onclick="switchTab('logsTab')"><svg class="icon" style="width:20px;height:20px"><use href="#i-file"/></svg>Логи</button>
     <button class="bottom-link" data-tab="warpTab" onclick="switchTab('warpTab')"><svg class="icon" style="width:20px;height:20px"><use href="#i-cloud"/></svg>WARP</button>
+    <button class="bottom-link" data-tab="xrayTab" onclick="switchTab('xrayTab')"><svg class="icon" style="width:20px;height:20px"><use href="#i-shield"/></svg>Xray</button>
     <button class="bottom-link" data-tab="configTab" onclick="switchTab('configTab')"><svg class="icon" style="width:20px;height:20px"><use href="#i-code"/></svg>JSON</button>
   </nav>
 </div>
@@ -507,7 +615,7 @@ small{color:var(--text-faint);font-size:11px}
 
 <script>
 let state = { hostname: window.location.hostname, profiles: [], onlyErrors: false, refreshTimer: null };
-const tabTitles = { clientsTab:"Устройства", camouflageTab:"Сайт-маскировка", promoTab:"Спонсорский канал", metricsTab:"Метрики", logsTab:"Логи сервера", warpTab:"WARP", configTab:"JSON Конфиг" };
+const tabTitles = { clientsTab:"Устройства", camouflageTab:"Сайт-маскировка", promoTab:"Спонсорский канал", metricsTab:"Статистика", logsTab:"Логи сервера", warpTab:"WARP", xrayTab:"Xray Роутинг", configTab:"JSON Конфиг" };
 
 function getApiUrl(endpoint){ const base = window.location.pathname.replace(/\/+$/, ""); return `${base}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`; }
 
@@ -560,6 +668,7 @@ function switchTab(tabId){
   if (tabId==='logsTab') loadLogs();
   if (tabId==='metricsTab') loadMetrics();
   if (tabId==='warpTab') loadWarp();
+  if (tabId==='xrayTab') loadXray();
   if (tabId==='promoTab') loadPromoTag();
   if (tabId==='camouflageTab') loadCamouflage();
 }
@@ -652,10 +761,14 @@ async function loadProfiles(){
         const activeText = (p.active_sessions>0)
           ? `<span class="badge badge-success"><span class="dot"></span>${p.active_sessions} онлайн</span>`
           : `<span class="badge badge-neutral"><span class="dot"></span>0</span>`;
+        const isXray = (p.backend === "127.0.0.1:9068");
+        const routeBadge = isXray
+          ? `<span class="badge badge-success" style="margin-left:4px;">Xray</span>`
+          : `<span class="badge badge-neutral" style="margin-left:4px;">Прямой</span>`;
         const pEncoded = encodeURIComponent(JSON.stringify(p));
         return `<tr>
           <td><strong style="color:#fff;">${escapeHtml(p.name)}</strong></td>
-          <td><span class="badge badge-info">${escapeHtml(p.carrier_mode)}</span></td>
+          <td><span class="badge badge-info">${escapeHtml(p.carrier_mode)}</span>${routeBadge}</td>
           <td>${activeText}</td>
           <td><span class="badge badge-warning">${limitText}</span></td>
           <td><div style="display:flex;align-items:center;gap:6px;">
@@ -774,9 +887,298 @@ async function refreshDashboardStatus(){
   }catch(e){}
 }
 
+const sessionsHistory = [];
+let metricsPollTimer = null;
+
+function toggleRawMetrics(){
+  const raw = document.getElementById("metricsRaw");
+  raw.style.display = raw.style.display === "none" ? "block" : "none";
+}
+
+function setMetricsPoll(){
+  if (metricsPollTimer) { clearInterval(metricsPollTimer); metricsPollTimer = null; }
+  const ms = parseInt(document.getElementById("metricsPollRate")?.value || "5000", 10);
+  if (ms > 0) metricsPollTimer = setInterval(()=>{ if (document.getElementById("metricsTab").style.display !== "none") loadMetrics(); }, ms);
+}
+
+function formatMetricValue(key, val){
+  const k = key.toLowerCase();
+  if (k.includes("bytes") || k.includes("_rx") || k.includes("_tx")) {
+    if (val >= 1073741824) return (val / 1073741824).toFixed(2) + " ГБ";
+    if (val >= 1048576) return (val / 1048576).toFixed(2) + " МБ";
+    if (val >= 1024) return (val / 1024).toFixed(1) + " КБ";
+    return Math.round(val) + " Б";
+  }
+  return Number.isInteger(val) ? val.toLocaleString("ru-RU") : val.toFixed(2);
+}
+
+function drawSessionsChart(){
+  const canvas = document.getElementById("sessionsChart");
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.parentElement.getBoundingClientRect();
+  const w = Math.max(280, rect.width - 24);
+  const h = 188;
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+
+  const pts = sessionsHistory.length ? sessionsHistory : [{t:"—", v:0}];
+  const maxVal = Math.max(4, ...pts.map(p=>p.v));
+  const padL = 36, padR = 12, padT = 14, padB = 24;
+  const cw = w - padL - padR, ch = h - padT - padB;
+
+  ctx.strokeStyle = "#1e2636";
+  ctx.lineWidth = 1;
+  ctx.font = "11px ui-monospace, monospace";
+  ctx.fillStyle = "#64748b";
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + (ch / 4) * i;
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+    const labelVal = Math.round(maxVal * (1 - i / 4));
+    ctx.fillText(String(labelVal), 4, y + 4);
+  }
+
+  if (pts.length === 1) {
+    const x = padL + cw / 2, y = padT + ch - (pts[0].v / maxVal) * ch;
+    ctx.fillStyle = "#3b82f6";
+    ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText(pts[0].t, x - 16, h - 6);
+    return;
+  }
+
+  const coords = pts.map((p, idx) => ({
+    x: padL + (idx / (pts.length - 1)) * cw,
+    y: padT + ch - (p.v / maxVal) * ch,
+    t: p.t, v: p.v
+  }));
+
+  const grad = ctx.createLinearGradient(0, padT, 0, padT + ch);
+  grad.addColorStop(0, "rgba(59, 130, 246, 0.34)");
+  grad.addColorStop(1, "rgba(59, 130, 246, 0.0)");
+
+  ctx.beginPath();
+  ctx.moveTo(coords[0].x, padT + ch);
+  coords.forEach(c => ctx.lineTo(c.x, c.y));
+  ctx.lineTo(coords[coords.length - 1].x, padT + ch);
+  ctx.closePath();
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  ctx.beginPath();
+  coords.forEach((c, i) => i === 0 ? ctx.moveTo(c.x, c.y) : ctx.lineTo(c.x, c.y));
+  ctx.strokeStyle = "#3b82f6";
+  ctx.lineWidth = 2.2;
+  ctx.stroke();
+
+  const last = coords[coords.length - 1];
+  ctx.fillStyle = "#14b8a6";
+  ctx.beginPath(); ctx.arc(last.x, last.y, 4, 0, Math.PI * 2); ctx.fill();
+
+  ctx.fillStyle = "#64748b";
+  ctx.fillText(coords[0].t, padL, h - 6);
+  ctx.fillText(last.t, Math.max(padL, last.x - 42), h - 6);
+}
+
+async function loadXray(){
+  try{
+    const data = await api("api/xray");
+    const statusRow = document.getElementById("xrayStatusRow");
+    const installBtn = document.getElementById("btnXrayInstall");
+    if (installBtn) installBtn.style.display = data.installed ? "none" : "inline-flex";
+
+    statusRow.innerHTML = [
+      data.installed
+        ? `<span class="badge badge-success"><span class="dot"></span>${escapeHtml(data.version || "Xray-core установлен")}</span>`
+        : `<span class="badge badge-danger"><span class="dot"></span>Xray не установлен</span>`,
+      data.xray_active
+        ? `<span class="badge badge-success"><span class="dot"></span>tproxy-xray: Активен</span>`
+        : `<span class="badge badge-neutral"><span class="dot"></span>tproxy-xray: Остановлен</span>`,
+      data.mtproxy_xray_active
+        ? `<span class="badge badge-success"><span class="dot"></span>mtproxy-xray (9068): Активен</span>`
+        : `<span class="badge badge-neutral"><span class="dot"></span>mtproxy-xray (9068): Остановлен</span>`,
+      `<span class="badge badge-info">SOCKS5: 127.0.0.1:${data.socks_port}</span>`
+    ].join("");
+
+    const profBox = document.getElementById("xrayProfilesList");
+    const profs = data.profiles || [];
+    if (!profs.length) {
+      profBox.innerHTML = `<div style="color:var(--text-faint);font-size:13px;">Нет настроенных прокси-профилей.</div>`;
+    } else {
+      profBox.innerHTML = profs.map(p => `
+        <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <input type="checkbox" class="xray-prof-chk" value="${escapeHtml(p.name)}" ${p.via_xray ? "checked" : ""} style="width:16px;height:16px;accent-color:var(--accent);">
+            <strong style="color:#fff;">${escapeHtml(p.name)}</strong>
+            <span class="badge badge-info">${escapeHtml(p.carrier_mode)}</span>
+          </div>
+          <span class="badge ${p.via_xray ? "badge-success" : "badge-neutral"}">${p.via_xray ? "Через Xray (9068)" : "Прямой (9067)"}</span>
+        </label>
+      `).join("");
+    }
+
+    const store = data.store || { active_id: "", items: [] };
+    const savedBox = document.getElementById("xraySavedList");
+    if (!store.items || !store.items.length) {
+      savedBox.innerHTML = `<div style="color:var(--text-faint);font-size:13px;">Сохранённых outbound-конфигов пока нет. Вставьте JSON ниже.</div>`;
+    } else {
+      savedBox.innerHTML = store.items.map(item => {
+        const isAct = item.id === store.active_id;
+        return `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:var(--bg-input);border:1px solid ${isAct ? "var(--accent)" : "var(--border)"};border-radius:var(--radius-sm);flex-wrap:wrap;">
+          <div>
+            <strong style="color:#fff;">${escapeHtml(item.name)}</strong>
+            <span class="badge badge-info" style="margin-left:6px;">${escapeHtml(item.protocol)}</span>
+            ${isAct ? `<span class="badge badge-success" style="margin-left:6px;">Активный</span>` : ""}
+          </div>
+          <div style="display:flex;gap:6px;">
+            ${!isAct ? `<button class="btn btn-primary btn-sm" onclick="selectXrayOutbound('${escapeHtml(item.id)}')">Выбрать</button>` : ""}
+            <button class="btn btn-secondary btn-sm" onclick="loadXrayIntoEditor('${encodeURIComponent(JSON.stringify(item))}')">В редактор</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteXrayOutbound('${escapeHtml(item.id)}')">Удалить</button>
+          </div>
+        </div>`;
+      }).join("");
+    }
+  }catch(err){ showToast("Ошибка Xray: " + err.message); }
+}
+
+function loadXrayIntoEditor(enc){
+  const item = JSON.parse(decodeURIComponent(enc));
+  document.getElementById("xrayNameInput").value = item.name || "";
+  document.getElementById("xrayJsonInput").value = JSON.stringify(item.outbound, null, 2);
+}
+
+function fillXrayExample(){
+  const ex = {
+    protocol: "hysteria",
+    settings: { address: "example.com", port: 443, version: 2 },
+    tag: "Hysteria2-Bridge",
+    streamSettings: {
+      network: "hysteria",
+      security: "tls",
+      hysteriaSettings: { version: 2, auth: "YOUR_AUTH_TOKEN", udpIdleTimeout: 60 },
+      tlsSettings: { serverName: "example.com", alpn: ["h3", "h2", "http/1.1"], fingerprint: "random" },
+      finalmask: { udp: [{ type: "salamander", settings: { password: "YOUR_SALAMANDER_PASSWORD" } }] }
+    }
+  };
+  document.getElementById("xrayNameInput").value = "Hysteria2 Пример";
+  document.getElementById("xrayJsonInput").value = JSON.stringify(ex, null, 2);
+}
+
+function formatXrayJson(){
+  try{
+    const el = document.getElementById("xrayJsonInput");
+    el.value = JSON.stringify(JSON.parse(el.value), null, 2);
+    showToast("JSON отформатирован");
+  }catch(err){ showToast("Ошибка JSON: " + err.message); }
+}
+
+async function saveXrayOutbound(activate){
+  const name = document.getElementById("xrayNameInput").value.trim();
+  const jsonTxt = document.getElementById("xrayJsonInput").value.trim();
+  if (!jsonTxt) return showToast("Вставьте JSON конфиг Xray");
+  try{
+    await api("api/xray/save", {
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({ name, json: jsonTxt, activate })
+    });
+    showToast(activate ? "Конфиг сохранён и активирован" : "Конфиг сохранён");
+    loadXray();
+  }catch(err){ showToast("Ошибка: " + err.message); }
+}
+
+async function selectXrayOutbound(id){
+  try{
+    await api("api/xray/select", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id}) });
+    showToast("Активный outbound переключён");
+    loadXray();
+  }catch(err){ showToast("Ошибка: " + err.message); }
+}
+
+async function deleteXrayOutbound(id){
+  if (!confirm("Удалить этот outbound-конфиг?")) return;
+  try{
+    await api("api/xray/delete", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id}) });
+    showToast("Конфиг удалён");
+    loadXray();
+  }catch(err){ showToast("Ошибка: " + err.message); }
+}
+
+async function xrayAction(action){
+  const box = document.getElementById("xrayTestBox");
+  box.style.display = "block";
+  box.textContent = action === "install" ? "Установка Xray-core..." : "Выполнение: " + action + "...";
+  try{
+    const res = await api("api/xray/action", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({action}) });
+    box.textContent = res.details || "Готово";
+    showToast("Xray: " + action + " выполнено");
+    loadXray();
+  }catch(err){
+    box.textContent = "Ошибка: " + err.message;
+    showToast("Ошибка Xray: " + err.message);
+  }
+}
+
+async function applyXrayRouting(){
+  const selected = Array.from(document.querySelectorAll(".xray-prof-chk:checked")).map(el => el.value);
+  try{
+    await api("api/xray/route", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({profiles: selected}) });
+    showToast("Маршрутизация прокси обновлена");
+    await Promise.all([loadXray(), loadProfiles()]);
+  }catch(err){ showToast("Ошибка: " + err.message); }
+}
+
 async function loadMetrics(){
-  try{ const data=await api("api/metrics"); document.getElementById("metricsRaw").textContent=JSON.stringify(data,null,2); }
-  catch(err){ document.getElementById("metricsRaw").textContent="Ошибка метрик: "+err.message; }
+  try{
+    const [data, profData] = await Promise.all([api("api/metrics"), api("api/profiles").catch(()=>({profiles:[]}))]);
+    document.getElementById("metricsRaw").textContent = JSON.stringify(data, null, 2);
+
+    const vals = data.values || {};
+    const live = Number(vals["tproxy_sessions_live"] || 0);
+    const nowLabel = new Date().toLocaleTimeString("ru-RU", {hour:"2-digit", minute:"2-digit", second:"2-digit"});
+    sessionsHistory.push({ t: nowLabel, v: live });
+    if (sessionsHistory.length > 30) sessionsHistory.shift();
+    drawSessionsChart();
+
+    const profs = profData.profiles || [];
+    const profBox = document.getElementById("profileStatsList");
+    if (profs.length) {
+      profBox.innerHTML = profs.map(p => {
+        const active = Number(p.active_sessions || 0);
+        const max = Number(p.max_sessions || 0);
+        const pct = max > 0 ? Math.min(100, Math.round((active / max) * 100)) : (active > 0 ? 35 : 0);
+        const limTxt = max > 0 ? `${active} / ${max}` : `${active} / ∞`;
+        return `<div class="prof-stat-row">
+          <div><strong style="color:#fff">${esc(p.name)}</strong></div>
+          <div><span class="badge badge-info">${esc((p.carrier_mode||"https").toUpperCase())}</span></div>
+          <div class="cap-bar"><div class="cap-fill" style="width:${pct}%"></div></div>
+          <div style="text-align:right;font-family:ui-monospace,monospace;font-size:12.5px;color:var(--text-dim)">${limTxt}</div>
+        </div>`;
+      }).join("");
+    } else {
+      profBox.innerHTML = `<div style="color:var(--text-faint);font-size:13px;">Нет настроенных профилей устройств.</div>`;
+    }
+
+    const hint = document.getElementById("metricsStatusHint");
+    hint.textContent = data.available ? `Обновлено в ${nowLabel} · Экспортёр активен` : `Экспортёр недоступен: ${data.error || "нет данных"}`;
+
+    const entries = Object.entries(vals).slice(0, 12);
+    const tiles = document.getElementById("metricsTiles");
+    if (entries.length) {
+      tiles.innerHTML = entries.map(([k, v]) => `<div class="metric-tile">
+        <div class="metric-tile-k" title="${esc(k)}">${esc(k.replace(/\{.*?\}/g, ""))}</div>
+        <div class="metric-tile-v">${esc(formatMetricValue(k, Number(v)))}</div>
+      </div>`).join("");
+    } else {
+      tiles.innerHTML = `<div style="color:var(--text-faint);font-size:13px;">Метрики пока отсутствуют.</div>`;
+    }
+    setMetricsPoll();
+  }catch(err){
+    document.getElementById("metricsRaw").textContent = "Ошибка метрик: " + err.message;
+  }
 }
 
 async function loadLogs(){

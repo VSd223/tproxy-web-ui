@@ -1,83 +1,59 @@
 <!DOCTYPE html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>О собаках — преданные друзья человека</title>
-  <meta name="description" content="Интересные факты о собаках: поведение, породы, история одомашнивания.">
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Верный След — Журнал о собаках и кинологии</title>
+  <meta name="description" content="История одомашнивания собак, группы пород, обоняние и взаимодействие с человеком.">
+  <link rel="stylesheet" href="/styles.css"><link rel="icon" href="/favicon.svg" type="image/svg+xml">
 </head>
 <body>
-<header class="nav-wrap">
-  <nav class="nav">
-    <a class="brand" href="/"><img src="/assets/dogs-logo.png" alt="Собаки" width="32" height="32" class="brand-img"> О собаках</a>
-    <a class="link" href="#story">История</a>
-    <a class="link" href="#facts">Факты</a>
-    <a class="link" href="/about">О сайте</a>
+<header class="dog-header">
+  <nav class="dog-nav">
+    <a class="dog-brand" href="/"><img src="/assets/dogs-logo.png" alt="Собаки" width="30" height="30"> Верный След</a>
+    <div class="dog-links"><a href="#breeds">Породы</a><a href="#science">Биология</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></div>
   </nav>
 </header>
-<main>
-  <section class="hero container">
-    <span class="badge"><span class="dot"></span>Неофициальный проект</span>
-    <h1>Все о <span class="grad">собаках</span></h1>
-    <p class="sub">Лучший друг человека: от волка до комнатной болонки — 15 000 лет верной дружбы.</p>
-    <div class="cta-row">
-      <a class="btn primary" href="#story">Читать</a>
-      <a class="btn" href="#facts">Факты</a>
+
+<main class="wrap">
+  <section class="hero">
+    <h1>Первый друг человека: 15 000 лет вместе</h1>
+    <p>От древних волчьих стай до современных спасателей, пастухов и верных городских компаньонов.</p>
+  </section>
+
+  <section id="breeds">
+    <div class="filter-row">
+      <button class="f-btn active" onclick="filterBreeds('all', this)">Все группы</button>
+      <button class="f-btn" onclick="filterBreeds('work', this)">Служебные</button>
+      <button class="f-btn" onclick="filterBreeds('herd', this)">Пастушьи</button>
+      <button class="f-btn" onclick="filterBreeds('comp', this)">Компаньоны</button>
     </div>
-    <div class="stats">
-      <div class="stat glass reveal"><b>15 000</b><span>лет одомашнивания</span></div>
-      <div class="stat glass reveal"><b>500+ млн</b><span>домашних собак</span></div>
-      <div class="stat glass reveal"><b>340+</b><span>признанных пород</span></div>
-      <div class="stat glass reveal"><b>№1</b><span>домашнее животное</span></div>
+
+    <div class="breed-grid" id="breedGrid">
+      <article class="card" data-grp="work"><span class="tag">Служебная</span><h3>Немецкая овчарка</h3><p>Универсальная рабочая порода: высокая обучаемость, выносливость и устойчивая психика.</p></article>
+      <article class="card" data-grp="herd"><span class="tag">Пастушья</span><h3>Бордер-колли</h3><p>Считается одной из самых интеллектуальных пород мира, способна запоминать сотни команд и названий предметов.</p></article>
+      <article class="card" data-grp="comp"><span class="tag">Компаньон</span><h3>Корги пемброк</h3><p>Коротколапая пастушья собака из Уэльса, ставшая любимым городским компаньоном благодаря живому характеру.</p></article>
+      <article class="card" data-grp="work"><span class="tag">Спасатель</span><h3>Лабрадор-ретривер</h3><p>Мягкая хватка, любовь к воде и дружелюбие сделали породу лидером среди собак-поводырей и спасателей.</p></article>
+      <article class="card" data-grp="herd"><span class="tag">Северная</span><h3>Сибирский хаски</h3><p>Выносливая ездовая порода, способная преодолевать десятки километров по снегу при экстремальном холоде.</p></article>
+      <article class="card" data-grp="comp"><span class="tag">Компаньон</span><h3>Бигль</h3><p>Компактная гончая с выдающимся обонянием и неизменным любопытством к окружающему миру.</p></article>
     </div>
   </section>
 
-  <section id="story" class="section">
-    <div class="container prose">
-      <span class="kicker">История</span>
-      <h2>От волка до породы</h2>
-      <p class="lead">Собаки — первые животные, которых человек одомашнил. И до сих пор остаются
-        самыми преданными.</p>
-      <h3>Одомашнивание</h3>
-      <p>Около 15 000 лет назад волки начали селиться рядом с лагерями людей. Самые дружелюбные
-        волки получали еду, самые храбрые — охрану. Так появились первые собаки. Это самое долгое
-        сотрудничество между видами в истории.</p>
-      <h3>Породы</h3>
-      <p>Человек создал более 340 пород: от гигантских данов до крошечных чихуахуа. Каждая порода —
-        результат селекции для конкретной задачи: охрана, выпас скота, охота, компания.</p>
-      <div class="quote glass reveal">
-        Собака единственный вид, который любит тебя больше, чем себя.
-        <footer>— Джош Биллингс</footer>
-      </div>
-    </div>
-  </section>
-
-  <section id="facts" class="section">
-    <div class="container">
-      <span class="kicker">Факты</span>
-      <h2>Интересные факты о собаках</h2>
-      <div class="facts-grid">
-        <div class="fact glass reveal"><span class="ico">👃</span><h3>100 000 раз</h3><p>Обоняние собаки в 100 000 раз чувствительнее человеческого.</p></div>
-        <div class="fact glass reveal"><span class="ico">😴</span><h3>12 часов</h3><p>Собаки спят 12–14 часов в день. Щенки — до 20 часов.</p></div>
-        <div class="fact glass reveal"><span class="ico">🏃</span><h3>72 км/ч</h3><p>Афганская борзая — самая быстрая собака (72 км/ч).</p></div>
-        <div class="fact glass reveal"><span class="ico">👂</span><h3>67 мышц</h3><p>У собаки 67 мышц в ухе. Она может поворачивать ухо на 180°.</p></div>
-        <div class="fact glass reveal"><span class="ico">👅</span><h3>Язык</h3><p>Собаки потеют через язык — облизывание охлаждает тело.</p></div>
-        <div class="fact glass reveal"><span class="ico">🌈</span><h3>Цветное зрение</h3><p>Собаки различают синий и жёлтый. Красный и зелёный — серый.</p></div>
-        <div class="fact glass reveal"><span class="ico">🐕</span><h3>Лабрадор</h3><p>Лабрадор — самая популярная порода в мире 30 лет подряд.</p></div>
-        <div class="fact glass reveal"><span class="ico">💤</span><h3>Быстрый сон</h3><p>Собаки видят сны — подёргивания во сне = сон о беге или игре.</p></div>
-      </div>
-    </div>
+  <section id="science" class="card reveal">
+    <h2 style="font-size:22px;margin-bottom:10px;">Обоняние и язык мимики</h2>
+    <p style="color:var(--muted);">У собаки около 300 миллионов обонятельных рецепторов (против 6 миллионов у человека), а специальная мышца над глазами — «бровь щенка» — сформировалась в ходе эволюции именно для эмоционального контакта с людьми.</p>
   </section>
 </main>
-<footer class="site-footer">
-  <div class="container">
-    <div class="footer-inner glass">
-      <span>Неофициальный проект.</span>
-      <nav><a href="/">Главная</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></nav>
-    </div>
-  </div>
-</footer>
+
+<footer class="dog-footer"><span>Верный След · Журнал о собаках</span><nav><a href="/">Главная</a><a href="/about">О сайте</a><a href="/privacy">Приватность</a></nav></footer>
 <script src="/script.js" defer></script>
-</body></html>
+<script>
+function filterBreeds(grp, btn) {
+  document.querySelectorAll(".f-btn").forEach(function(b){ b.classList.remove("active"); });
+  btn.classList.add("active");
+  document.querySelectorAll("#breedGrid .card").forEach(function(c){
+    c.style.display = (grp === "all" || c.getAttribute("data-grp") === grp) ? "block" : "none";
+  });
+}
+</script>
+</body>
+</html>

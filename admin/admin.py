@@ -31,6 +31,14 @@ BASE_PATH = os.environ.get("BASE_PATH", "").strip("/")
 TPROXY_CONFIG = "/etc/tproxy-server/config.json"
 MTPROXY_ENV = "/etc/mtproxy/mtproxy.env"
 PUBLIC_DIR = "/srv/tproxy-site"
+XRAY_DIR = "/etc/xray-tproxy"
+XRAY_CONFIG_FILE = "/etc/xray-tproxy/config.json"
+XRAY_OUTBOUNDS_FILE = "/etc/tproxy-server/xray_outbounds.json"
+XRAY_SOCKS_PORT = 10808
+XRAY_HTTP_PORT = 10809
+XRAY_TPROXY_PORT = 12345
+DIRECT_BACKEND = "127.0.0.1:9067"
+XRAY_BACKEND = "127.0.0.1:9068"
 
 SEARCH_PRESET_DIRS = [
     "/opt/tproxy-sites",
@@ -284,6 +292,9 @@ def save_profiles_data(profiles_list):
     
     run("/usr/bin/install", "-o", "tproxy", "-g", "tproxy", "-m", "0400", PROFILES, "/run/tproxy-server/profiles.json")
     run("systemctl", "restart", "tproxy-server.service", "mtproxy.service")
+    _, mx_code = run("systemctl", "is-active", "mtproxy-xray.service")
+    if mx_code == 0:
+        run("systemctl", "restart", "mtproxy-xray.service")
     return validated
 
 
@@ -354,6 +365,206 @@ def apply_site_preset(key):
     run("chmod", "-R", "a+rX", PUBLIC_DIR)
     run("systemctl", "restart", "tproxy-server.service")
     return key
+
+
+def find_xray_bin():
+    for candidate in (shutil.which("xray"), "/usr/local/bin/xray", "/usr/bin/xray"):
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def load_xray_store():
+    if os.path.exists(XRAY_OUTBOUNDS_FILE):
+        try:
+            with open(XRAY_OUTBOUNDS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("items"), list):
+                return data
+        except Exception:
+            pass
+    return {"active_id": "", "items": []}
+
+
+def save_xray_store(store):
+    os.makedirs(os.path.dirname(XRAY_OUTBOUNDS_FILE), exist_ok=True)
+    with open(XRAY_OUTBOUNDS_FILE, "w", encoding="utf-8") as f:
+        json.dump(store, f, ensure_ascii=False, indent=2)
+    return store
+
+
+def normalize_xray_outbound(raw_data):
+    if isinstance(raw_data, str):
+        raw_data = json.loads(raw_data)
+    if not isinstance(raw_data, dict):
+        raise ValueError("Конфиг Xray должен быть JSON-объектом")
+    if "outbounds" in raw_data and isinstance(raw_data["outbounds"], list) and raw_data["outbounds"]:
+        ob = None
+        for item in raw_data["outbounds"]:
+            if isinstance(item, dict) and item.get("protocol") not in ("freedom", "blackhole"):
+                ob = dict(item)
+                break
+        if ob is None:
+            ob = dict(raw_data["outbounds"][0])
+    else:
+        ob = dict(raw_data)
+
+    proto = str(ob.get("protocol", "")).strip()
+    if not proto:
+        raise ValueError("В JSON отсутствует поле 'protocol' (например: hysteria, vless, vmess, trojan, socks)")
+    label = str(ob.get("tag", "")).strip() or proto
+    ob["tag"] = "proxy-out"
+    return ob, proto, label
+
+
+def write_xray_config(outbound_obj):
+    os.makedirs(XRAY_DIR, exist_ok=True)
+    ob = dict(outbound_obj)
+    ob["tag"] = "proxy-out"
+    cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [
+            {
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "port": XRAY_SOCKS_PORT,
+                "protocol": "socks",
+                "settings": {"auth": "noauth", "udp": True}
+            },
+            {
+                "tag": "http-in",
+                "listen": "127.0.0.1",
+                "port": XRAY_HTTP_PORT,
+                "protocol": "http"
+            },
+            {
+                "tag": "tproxy-in",
+                "listen": "127.0.0.1",
+                "port": XRAY_TPROXY_PORT,
+                "protocol": "dokodemo-door",
+                "settings": {"network": "tcp,udp", "followRedirect": True},
+                "sniffing": {"enabled": True, "destOverride": ["http", "tls"]},
+                "streamSettings": {"sockopt": {"tproxy": "tproxy"}}
+            }
+        ],
+        "outbounds": [
+            ob,
+            {"protocol": "freedom", "tag": "direct"}
+        ],
+        "routing": {
+            "domainStrategy": "AsIs",
+            "rules": [
+                {
+                    "type": "field",
+                    "inboundTag": ["socks-in", "http-in", "tproxy-in"],
+                    "outboundTag": "proxy-out"
+                }
+            ]
+        }
+    }
+    with open(XRAY_CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.chmod(XRAY_CONFIG_FILE, 0o644)
+
+
+def ensure_xray_services():
+    xray_bin = find_xray_bin() or "/usr/local/bin/xray"
+    xray_svc = f"""[Unit]
+Description=Xray Outbound Proxy for TProxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={xray_bin} run -c {XRAY_CONFIG_FILE}
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+"""
+    with open("/etc/systemd/system/tproxy-xray.service", "w", encoding="utf-8") as f:
+        f.write(xray_svc)
+
+    # Dedicated mtproxy-xray launcher (port 9068) routed via Xray UID TPROXY
+    launcher = """#!/usr/bin/env python3
+import json, os, subprocess
+env_vars = {}
+if os.path.exists("/etc/mtproxy/mtproxy.env"):
+    with open("/etc/mtproxy/mtproxy.env", "r", encoding="utf-8") as f:
+        for line in f:
+            if "=" in line and not line.strip().startswith("#"):
+                k, v = line.strip().split("=", 1)
+                env_vars[k.strip()] = v.strip().strip("'\\\"")
+cmd = [
+    "/opt/MTProxy/objs/bin/mtproto-proxy",
+    "-u", "mtproxy-xray",
+    "-p", "8889",
+    "-H", "9068",
+    "-M", env_vars.get("MTPROXY_WORKERS", "1"),
+    "-C", env_vars.get("MTPROXY_MAX_CONNECTIONS", "4096"),
+    "--http-stats",
+]
+tag = env_vars.get("MTPROXY_TAG", "").strip().lower()
+if tag:
+    cmd.extend(["-P", tag])
+if os.path.exists("/etc/tproxy-server/profiles.json"):
+    with open("/etc/tproxy-server/profiles.json", "r", encoding="utf-8") as f:
+        for p in json.load(f).get("profiles", []):
+            sec = str(p.get("secret", "")).strip().lower()
+            if sec.startswith("dd") and len(sec) == 34:
+                sec = sec[2:]
+            if len(sec) == 32:
+                cmd.extend(["-S", sec])
+cmd.extend(["--aes-pwd", "/etc/mtproxy/proxy-secret", "/etc/mtproxy/proxy-multi.conf"])
+os.execv(cmd[0], cmd)
+"""
+    with open("/usr/local/sbin/mtproxy-xray-launcher", "w", encoding="utf-8") as f:
+        f.write(launcher)
+    os.chmod("/usr/local/sbin/mtproxy-xray-launcher", 0o755)
+
+    route_script = f"""#!/bin/bash
+set -e
+id mtproxy-xray >/dev/null 2>&1 || useradd --system --home /nonexistent --shell /usr/sbin/nologin mtproxy-xray
+UID_NUM=$(id -u mtproxy-xray)
+if ip rule list | grep -q "fwmark 0x1 lookup 100"; then :; else
+  ip rule add fwmark 1 table 100 2>/dev/null || true
+  ip route add local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
+fi
+iptables -t mangle -N TPROXY_XRAY 2>/dev/null || iptables -t mangle -F TPROXY_XRAY
+iptables -t mangle -A TPROXY_XRAY -d 127.0.0.0/8 -j RETURN
+iptables -t mangle -A TPROXY_XRAY -d 10.0.0.0/8 -j RETURN
+iptables -t mangle -A TPROXY_XRAY -d 172.16.0.0/12 -j RETURN
+iptables -t mangle -A TPROXY_XRAY -d 192.168.0.0/16 -j RETURN
+iptables -t mangle -A TPROXY_XRAY -p tcp -m owner --uid-owner "$UID_NUM" -j MARK --set-mark 1
+iptables -t mangle -C OUTPUT -j TPROXY_XRAY 2>/dev/null || iptables -t mangle -A OUTPUT -j TPROXY_XRAY
+iptables -t mangle -N TPROXY_XRAY_IN 2>/dev/null || iptables -t mangle -F TPROXY_XRAY_IN
+iptables -t mangle -A TPROXY_XRAY_IN -p tcp -m mark --mark 1 -j TPROXY --on-port {XRAY_TPROXY_PORT} --on-ip 127.0.0.1 --tproxy-mark 1
+iptables -t mangle -C PREROUTING -j TPROXY_XRAY_IN 2>/dev/null || iptables -t mangle -A PREROUTING -j TPROXY_XRAY_IN
+"""
+    with open("/usr/local/sbin/tproxy-xray-route", "w", encoding="utf-8") as f:
+        f.write(route_script)
+    os.chmod("/usr/local/sbin/tproxy-xray-route", 0o755)
+
+    mt_xray_svc = """[Unit]
+Description=MTProxy Backend Routed via Xray
+After=network-online.target tproxy-xray.service
+Wants=tproxy-xray.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/tproxy-xray-route
+ExecStart=/usr/local/sbin/mtproxy-xray-launcher
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+"""
+    with open("/etc/systemd/system/mtproxy-xray.service", "w", encoding="utf-8") as f:
+        f.write(mt_xray_svc)
+    run("systemctl", "daemon-reload")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -523,6 +734,38 @@ class Handler(BaseHTTPRequestHandler):
                 "installed": installed,
                 "connected": connected,
                 "details": details
+            })
+        elif path == "/api/xray":
+            xray_bin = find_xray_bin()
+            installed = xray_bin is not None
+            ver = ""
+            if installed:
+                v_out, _ = run(xray_bin, "version")
+                ver = v_out.splitlines()[0] if v_out else ""
+            _, x_code = run("systemctl", "is-active", "tproxy-xray.service")
+            _, mx_code = run("systemctl", "is-active", "mtproxy-xray.service")
+            store = load_xray_store()
+            profs = load_profiles_data()
+            prof_routes = [
+                {
+                    "name": p.get("name", ""),
+                    "carrier_mode": p.get("carrier_mode", "https"),
+                    "backend": p.get("backend", DIRECT_BACKEND),
+                    "via_xray": p.get("backend", DIRECT_BACKEND) == XRAY_BACKEND
+                }
+                for p in profs
+            ]
+            self.send_json(200, {
+                "installed": installed,
+                "version": ver,
+                "xray_active": x_code == 0,
+                "mtproxy_xray_active": mx_code == 0,
+                "socks_port": XRAY_SOCKS_PORT,
+                "http_port": XRAY_HTTP_PORT,
+                "xray_backend": XRAY_BACKEND,
+                "direct_backend": DIRECT_BACKEND,
+                "store": store,
+                "profiles": prof_routes
             })
         else:
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -742,6 +985,135 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.body_json()
                 profiles = data.get("profiles", [])
                 saved = save_profiles_data(profiles)
+                self.send_json(200, {"ok": True, "profiles": saved})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/xray/save":
+            try:
+                data = self.body_json()
+                raw_json = data.get("json", "")
+                name = str(data.get("name", "")).strip()
+                activate = bool(data.get("activate", True))
+                ob, proto, label = normalize_xray_outbound(raw_json)
+                if not name:
+                    name = label
+                store = load_xray_store()
+                item_id = str(data.get("id", "")).strip() or secrets.token_hex(6)
+                existing = next((x for x in store["items"] if x["id"] == item_id), None)
+                entry = {"id": item_id, "name": name, "protocol": proto, "outbound": ob}
+                if existing:
+                    existing.update(entry)
+                else:
+                    store["items"].append(entry)
+                if activate or not store.get("active_id"):
+                    store["active_id"] = item_id
+                    write_xray_config(ob)
+                    if find_xray_bin():
+                        ensure_xray_services()
+                        run("systemctl", "enable", "--now", "tproxy-xray.service")
+                        run("systemctl", "restart", "tproxy-xray.service")
+                save_xray_store(store)
+                self.send_json(200, {"ok": True, "item": entry, "store": store})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/xray/select":
+            try:
+                item_id = str(self.body_json().get("id", "")).strip()
+                store = load_xray_store()
+                item = next((x for x in store["items"] if x["id"] == item_id), None)
+                if not item:
+                    raise ValueError("Конфиг Xray не найден")
+                store["active_id"] = item_id
+                save_xray_store(store)
+                write_xray_config(item["outbound"])
+                if find_xray_bin():
+                    ensure_xray_services()
+                    run("systemctl", "enable", "--now", "tproxy-xray.service")
+                    run("systemctl", "restart", "tproxy-xray.service")
+                self.send_json(200, {"ok": True, "active_id": item_id})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/xray/delete":
+            try:
+                item_id = str(self.body_json().get("id", "")).strip()
+                store = load_xray_store()
+                store["items"] = [x for x in store["items"] if x["id"] != item_id]
+                if store.get("active_id") == item_id:
+                    store["active_id"] = store["items"][0]["id"] if store["items"] else ""
+                    if store["items"]:
+                        write_xray_config(store["items"][0]["outbound"])
+                save_xray_store(store)
+                self.send_json(200, {"ok": True, "store": store})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/xray/action":
+            try:
+                action = str(self.body_json().get("action", "")).strip()
+                if action == "install":
+                    arch_out, _ = run("uname", "-m")
+                    pkg_arch = "arm64-v8a" if ("aarch64" in arch_out or "arm64" in arch_out) else "64"
+                    cmd = (
+                        f"set -e; TMP=$(mktemp -d); "
+                        f"curl -fsSL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-{pkg_arch}.zip -o \"$TMP/xray.zip\"; "
+                        f"python3 -c \"import zipfile; zipfile.ZipFile('$TMP/xray.zip').extractall('$TMP/ex')\"; "
+                        f"install -m 0755 \"$TMP/ex/xray\" /usr/local/bin/xray; "
+                        f"mkdir -p /usr/local/share/xray; "
+                        f"cp -f \"$TMP/ex/\"*.dat /usr/local/share/xray/ 2>/dev/null || true; "
+                        f"rm -rf \"$TMP\""
+                    )
+                    out, code = run("bash", "-c", cmd, timeout_sec=120)
+                    if code == 0:
+                        store = load_xray_store()
+                        active = next((x for x in store["items"] if x["id"] == store.get("active_id")), None)
+                        if active:
+                            write_xray_config(active["outbound"])
+                        elif not os.path.exists(XRAY_CONFIG_FILE):
+                            write_xray_config({"protocol": "freedom", "tag": "proxy-out"})
+                        ensure_xray_services()
+                    self.send_json(200 if code == 0 else 500, {"ok": code == 0, "details": out or "Xray-core установлен"})
+                    return
+                if action in ("start", "stop", "restart"):
+                    if action != "stop":
+                        ensure_xray_services()
+                    out, code = run("systemctl", action, "tproxy-xray.service")
+                    if action in ("start", "restart"):
+                        run("systemctl", "enable", "tproxy-xray.service")
+                        run("systemctl", action, "mtproxy-xray.service")
+                        run("systemctl", "enable", "mtproxy-xray.service")
+                    else:
+                        run("systemctl", "stop", "mtproxy-xray.service")
+                    self.send_json(200 if code == 0 else 500, {"ok": code == 0, "details": out or f"Xray: {action}"})
+                    return
+                if action == "test":
+                    out, code = run("curl", "-s", "--max-time", "8", "--socks5-hostname", f"127.0.0.1:{XRAY_SOCKS_PORT}", "https://ipinfo.io/json", timeout_sec=10)
+                    self.send_json(200 if code == 0 else 500, {"ok": code == 0, "details": out or "Нет ответа через Xray SOCKS5"})
+                    return
+                self.send_json(400, {"error": "Допустимы: install, start, stop, restart, test"})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/xray/route":
+            try:
+                data = self.body_json()
+                profiles = load_profiles_data()
+                if "profiles" in data and isinstance(data["profiles"], list):
+                    selected = set(str(x) for x in data["profiles"])
+                    for p in profiles:
+                        p["backend"] = XRAY_BACKEND if p.get("name") in selected else DIRECT_BACKEND
+                else:
+                    prof_name = str(data.get("profile", "")).strip()
+                    via_xray = bool(data.get("via_xray", False))
+                    found = False
+                    for p in profiles:
+                        if p.get("name") == prof_name:
+                            p["backend"] = XRAY_BACKEND if via_xray else DIRECT_BACKEND
+                            found = True
+                    if not found:
+                        raise ValueError(f"Профиль {prof_name} не найден")
+                saved = save_profiles_data(profiles)
+                if any(p.get("backend") == XRAY_BACKEND for p in saved) and find_xray_bin():
+                    ensure_xray_services()
+                    run("systemctl", "enable", "--now", "tproxy-xray.service")
+                    run("systemctl", "enable", "--now", "mtproxy-xray.service")
                 self.send_json(200, {"ok": True, "profiles": saved})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})

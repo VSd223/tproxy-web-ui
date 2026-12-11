@@ -183,12 +183,74 @@ if [[ -f /proc/sys/net/netfilter/nf_conntrack_max ]]; then
   fi
 fi
 
+# ─── Прокси для скачивания (WARP Proxy / внешний SOCKS5/HTTP) ────────────
+DOWNLOAD_PROXY=""
+
+setup_download_proxy() {
+  local reason="${1:-Не удалось напрямую подключиться к ресурсу (Telegram / GitHub).}"
+  echo ""
+  warn "$reason"
+  echo -e "${W}Выберите способ проксирования ТОЛЬКО для скачивания файлов (весь трафик сервера не затрагивается):${D}"
+  echo "  1) Установить/запустить Cloudflare WARP в режиме Proxy (socks5h://127.0.0.1:40000)"
+  echo "  2) Указать свой прокси (SOCKS5 или HTTP, например socks5h://127.0.0.1:10808)"
+  echo "  3) Продолжить напрямую без прокси"
+  read -rp "Выбор [1-3]: " PX_CHOICE
+
+  case "${PX_CHOICE:-3}" in
+    1)
+      if ! command -v warp-cli &>/dev/null; then
+        info "Устанавливаю Cloudflare WARP (режим Proxy)..."
+        curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+        echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+        apt-get update -qq && apt-get install -y -qq cloudflare-warp >/dev/null 2>&1
+      fi
+      warp-cli --accept-tos registration new >/dev/null 2>&1 || warp-cli --accept-tos register >/dev/null 2>&1 || true
+      warp-cli --accept-tos mode proxy >/dev/null 2>&1 || true
+      warp-cli --accept-tos connect >/dev/null 2>&1 || true
+      sleep 3
+      DOWNLOAD_PROXY="socks5h://127.0.0.1:40000"
+      ok "WARP Proxy активен: ${DOWNLOAD_PROXY} (используется только для скачивания)"
+      ;;
+    2)
+      read -rp "Введите URL прокси (например socks5h://127.0.0.1:10808 или http://127.0.0.1:8080): " CUSTOM_PX
+      if [[ -n "$CUSTOM_PX" ]]; then
+        DOWNLOAD_PROXY="$CUSTOM_PX"
+        ok "Будет использован прокси для скачивания: ${DOWNLOAD_PROXY}"
+      fi
+      ;;
+    *)
+      DOWNLOAD_PROXY=""
+      ;;
+  esac
+}
+
+curl_dl() {
+  if [[ -n "$DOWNLOAD_PROXY" ]]; then
+    curl --proxy "$DOWNLOAD_PROXY" "$@"
+  else
+    curl "$@"
+  fi
+}
+
+with_dl_proxy() {
+  if [[ -n "$DOWNLOAD_PROXY" ]]; then
+    ALL_PROXY="$DOWNLOAD_PROXY" all_proxy="$DOWNLOAD_PROXY" HTTPS_PROXY="$DOWNLOAD_PROXY" https_proxy="$DOWNLOAD_PROXY" HTTP_PROXY="$DOWNLOAD_PROXY" http_proxy="$DOWNLOAD_PROXY" "$@"
+  else
+    "$@"
+  fi
+}
+
+# Проверяем доступность core.telegram.org и GitHub заранее
+if ! curl -fsSL --max-time 5 https://core.telegram.org/getProxySecret -o /dev/null 2>/dev/null || ! curl -fsSL --max-time 5 https://github.com -o /dev/null 2>/dev/null; then
+  setup_download_proxy "Прямой доступ к core.telegram.org или github.com ограничен."
+fi
+
 # ─── Go check ───────────────────────────────────────────────────────────
 if ! command -v go &>/dev/null; then
   info "Устанавливаю Go 1.23..."
   GO_VER="1.23.1"
   rm -rf /usr/local/go
-  curl -sL "https://go.dev/dl/go${GO_VER}.linux-amd64.tar.gz" | tar -C /usr/local -xzf -
+  curl_dl -sL "https://go.dev/dl/go${GO_VER}.linux-amd64.tar.gz" | tar -C /usr/local -xzf -
   echo 'export PATH=$PATH:/usr/local/go/bin' > /etc/profile.d/go.sh
   export PATH=$PATH:/usr/local/go/bin
   ok "Go установлен"
@@ -198,9 +260,12 @@ fi
 WORKDIR="/root/tproxy-work"
 mkdir -p "$WORKDIR"
 if [[ -d "$WORKDIR/tproxy-server/.git" ]]; then
-  git -C "$WORKDIR/tproxy-server" pull --quiet 2>/dev/null || true
+  with_dl_proxy git -C "$WORKDIR/tproxy-server" pull --quiet 2>/dev/null || true
 else
-  git clone --depth 1 https://github.com/telegramdesktop/tproxy-server.git "$WORKDIR/tproxy-server" --quiet
+  if ! with_dl_proxy git clone --depth 1 https://github.com/telegramdesktop/tproxy-server.git "$WORKDIR/tproxy-server" --quiet; then
+    setup_download_proxy "Не удалось клонировать tproxy-server с GitHub."
+    with_dl_proxy git clone --depth 1 https://github.com/telegramdesktop/tproxy-server.git "$WORKDIR/tproxy-server" --quiet || fail "Ошибка скачивания tproxy-server"
+  fi
 fi
 
 info "Собираю tproxy-server..."
@@ -210,7 +275,10 @@ install -m 0755 tproxy-server /usr/local/bin/tproxy-server
 ok "tproxy-server собран"
 
 info "Собираю официальный MTProxy..."
-bash deploy/install-mtproxy.sh 2>&1 | tail -1 || fail "Ошибка сборки MTProxy"
+if ! with_dl_proxy bash deploy/install-mtproxy.sh 2>&1 | tail -1; then
+  setup_download_proxy "Не удалось скачать или собрать MTProxy."
+  with_dl_proxy bash deploy/install-mtproxy.sh 2>&1 | tail -1 || fail "Ошибка сборки MTProxy"
+fi
 ok "MTProxy собран"
 
 # ─── User & System Setup ────────────────────────────────────────────────
@@ -219,8 +287,18 @@ id mtproxy &>/dev/null || useradd --system --home /nonexistent --shell /usr/sbin
 mkdir -p /etc/tproxy-server /etc/mtproxy /var/log/tproxy /opt/tproxy-admin /opt/tproxy-sites "$PUBLIC_DIR"
 
 # ─── Download Telegram DC Configs ──────────────────────────────────────
-[[ ! -s /etc/mtproxy/proxy-secret ]] && curl -fsSL https://core.telegram.org/getProxySecret -o /etc/mtproxy/proxy-secret
-[[ ! -s /etc/mtproxy/proxy-multi.conf ]] && curl -fsSL https://core.telegram.org/getProxyConfig -o /etc/mtproxy/proxy-multi.conf
+if [[ ! -s /etc/mtproxy/proxy-secret ]]; then
+  if ! curl_dl -fsSL --max-time 10 https://core.telegram.org/getProxySecret -o /etc/mtproxy/proxy-secret; then
+    setup_download_proxy "Не удалось скачать proxy-secret с core.telegram.org."
+    curl_dl -fsSL --max-time 15 https://core.telegram.org/getProxySecret -o /etc/mtproxy/proxy-secret || fail "Не удалось скачать proxy-secret"
+  fi
+fi
+if [[ ! -s /etc/mtproxy/proxy-multi.conf ]]; then
+  if ! curl_dl -fsSL --max-time 10 https://core.telegram.org/getProxyConfig -o /etc/mtproxy/proxy-multi.conf; then
+    setup_download_proxy "Не удалось скачать proxy-multi.conf с core.telegram.org."
+    curl_dl -fsSL --max-time 15 https://core.telegram.org/getProxyConfig -o /etc/mtproxy/proxy-multi.conf || fail "Не удалось скачать proxy-multi.conf"
+  fi
+fi
 
 # ─── Save/Preserve Database & Secrets ──────────────────────────────────
 SECRET="dd$(openssl rand -hex 16)"
