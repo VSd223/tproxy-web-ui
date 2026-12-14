@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-tproxy-cdn-bridge: HTTP GET-only adapter, real-time client/GeoIP/UA monitor,
-and per-device / per-profile traffic quota enforcer (daily / monthly / total / unlimited)
+tproxy-cdn-bridge: HTTP GET-only adapter (including automatic WebSocket-over-GET fallback),
+real-time client/GeoIP/UA monitor, and per-device / per-profile traffic quota enforcer
 between CDNs (e.g. Yandex Cloud CDN / Cloudflare) and telegramdesktop/tproxy-server.
 """
 import atexit
 import base64
+import collections
 import hashlib
 import hmac
 import http.client
@@ -16,6 +17,7 @@ import queue
 import re
 import select
 import socket
+import struct
 import threading
 import time
 from datetime import datetime, timedelta
@@ -46,6 +48,9 @@ CHUNK_LOCK = threading.Lock()
 CHUNK_STORE = {}  # cid -> {"ts": float, "parts": {idx: bytes}, "tot": int}
 THREAD_LOCAL = threading.local()
 
+WS_LOCK = threading.Lock()
+WS_TUNNELS = {}   # wid -> tunnel dict
+
 STATS_LOCK = threading.Lock()
 STATS_DIRTY = False
 CAMOUFLAGE_HITS = 0
@@ -54,20 +59,21 @@ GEO_CACHE = {}          # ip -> {"cc": str, "country": str, "city": str, "isp": 
 GEO_PENDING = set()
 GEO_QUEUE = queue.Queue(maxsize=512)
 TOKEN_TO_CLIENT = {}    # bearer_token -> {"key": str, "profile": str, "ts": float}
-RECENT_BOOTSTRAP = {}   # (ip, ua_hash) -> {"profile": str, "ts": float}
+RECENT_BOOTSTRAP = {}   # (ip, ua_hash) -> {"profile": str, "host": str, "via_cdn": bool, "ts": float}
 
 VALID_PERIODS = ("daily", "monthly", "total", "unlimited")
 
 DEFAULT_SETTINGS = {
-    "max_chunk": 6500,
+    "max_chunk": 3800,                 # Safe for strict 4KB URI limits on Yandex Cloud CDN & Nginx
     "real_ip_header": "auto",
     "session_ttl_sec": 45,
     "default_quota_bytes": 0,          # 0 = unlimited
     "default_quota_period": "daily",   # daily | monthly | total | unlimited
-    "ip_quota_gb": 0.0,                # legacy compat mirror
+    "ip_quota_gb": 0.0,
+    "cdn_domains": [],                 # optional explicit CDN domains
     "banned_ips": [],
     "banned_keys": [],
-    "client_overrides": {}             # key -> {"label": str, "mode": "inherit"|"unlimited"|"custom", "quota_bytes": int, "period": str}
+    "client_overrides": {}
 }
 SETTINGS = dict(DEFAULT_SETTINGS)
 
@@ -104,7 +110,11 @@ def load_settings():
             with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
                 raw = json.load(f)
             if isinstance(raw, dict):
-                SETTINGS["max_chunk"] = max(1500, min(14000, int(raw.get("max_chunk", 6500))))
+                mc = int(raw.get("max_chunk", 3800))
+                # Migrate old 6500 default down to 3800 so strict 4KB CDN URI limits don't drop packets
+                if mc == 6500 and not raw.get("custom_chunk_set"):
+                    mc = 3800
+                SETTINGS["max_chunk"] = max(1500, min(14000, mc))
                 hdr = str(raw.get("real_ip_header", "auto")).strip()
                 SETTINGS["real_ip_header"] = hdr if hdr in (
                     "auto", "X-Forwarded-For", "CF-Connecting-IP", "True-Client-IP", "X-Real-IP"
@@ -120,6 +130,9 @@ def load_settings():
                 SETTINGS["default_quota_period"] = per if per in VALID_PERIODS else "daily"
                 SETTINGS["ip_quota_gb"] = round(SETTINGS["default_quota_bytes"] / (1024 ** 3), 4)
 
+                cdoms = raw.get("cdn_domains", [])
+                if isinstance(cdoms, list):
+                    SETTINGS["cdn_domains"] = sorted(set(str(x).strip().lower() for x in cdoms if str(x).strip()))
                 banned = raw.get("banned_ips", [])
                 if isinstance(banned, list):
                     SETTINGS["banned_ips"] = sorted(set(str(x).strip() for x in banned if str(x).strip()))
@@ -136,9 +149,11 @@ def load_settings():
 def save_settings():
     ensure_data_dir()
     SETTINGS["ip_quota_gb"] = round(int(SETTINGS.get("default_quota_bytes", 0)) / (1024 ** 3), 4)
+    out = dict(SETTINGS)
+    out["custom_chunk_set"] = True
     tmp = SETTINGS_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(SETTINGS, f, ensure_ascii=False, indent=2)
+        json.dump(out, f, ensure_ascii=False, indent=2)
     os.replace(tmp, SETTINGS_FILE)
 
 
@@ -236,51 +251,57 @@ def schedule_geo_lookup(ip_str):
 
 
 def _fetch_geo_for_ip(ip_str):
-    # Provider 1: ip-api.com (fast, supports Russian city/country names + ISP)
     try:
         req = Request(
-            f"http://ip-api.com/json/{ip_str}?fields=status,country,countryCode,city,isp,org&lang=ru",
-            headers={"User-Agent": "tproxy-cdn-bridge/2.0"}
+            f"http://ip-api.com/json/{ip_str}?fields=status,country,countryCode,regionName,city,isp,org,as&lang=ru",
+            headers={"User-Agent": "tproxy-cdn-bridge/2.1"}
         )
         with urlopen(req, timeout=2.5) as resp:
             data = json.loads(resp.read(16384).decode("utf-8", "replace"))
         if data.get("status") == "success":
             cc = str(data.get("countryCode", "")).strip().upper()
             country = str(data.get("country", "")).strip()
+            region = str(data.get("regionName", "")).strip()
             city = str(data.get("city", "")).strip()
             isp = str(data.get("isp") or data.get("org") or "").strip()
+            asn = str(data.get("as", "")).strip()
             parts = [x for x in (cc or country, city, isp[:28] if isp else "") if x]
             return {
                 "cc": cc,
                 "country": country,
+                "region": region,
                 "city": city,
-                "isp": isp[:48],
+                "isp": isp[:56],
+                "asn": asn[:48],
                 "summary": " · ".join(parts) if parts else country,
                 "ts": time.time()
             }
     except Exception:
         pass
 
-    # Provider 2: ipwho.is (HTTPS fallback)
     try:
         req = Request(
             f"https://ipwho.is/{ip_str}?lang=ru",
-            headers={"User-Agent": "tproxy-cdn-bridge/2.0"}
+            headers={"User-Agent": "tproxy-cdn-bridge/2.1"}
         )
         with urlopen(req, timeout=2.5) as resp:
             data = json.loads(resp.read(16384).decode("utf-8", "replace"))
         if data.get("success"):
             cc = str(data.get("country_code", "")).strip().upper()
             country = str(data.get("country", "")).strip()
+            region = str(data.get("region", "")).strip()
             city = str(data.get("city", "")).strip()
             conn = data.get("connection") or {}
             isp = str(conn.get("isp") or conn.get("org") or "").strip()
+            asn = f"AS{conn.get('asn')}" if conn.get("asn") else ""
             parts = [x for x in (cc or country, city, isp[:28] if isp else "") if x]
             return {
                 "cc": cc,
                 "country": country,
+                "region": region,
                 "city": city,
-                "isp": isp[:48],
+                "isp": isp[:56],
+                "asn": asn,
                 "summary": " · ".join(parts) if parts else country,
                 "ts": time.time()
             }
@@ -308,27 +329,40 @@ def geo_lookup_worker():
 
 def get_geo_info(ip_str):
     if not ip_str:
-        return {"cc": "", "country": "", "city": "", "isp": "", "summary": ""}
+        return {"cc": "", "country": "", "region": "", "city": "", "isp": "", "asn": "", "summary": ""}
     if _is_private_or_local_ip(ip_str):
-        return {"cc": "LAN", "country": "Локальная сеть", "city": "", "isp": "", "summary": "Локальная сеть"}
+        return {"cc": "LAN", "country": "Локальная сеть", "region": "", "city": "", "isp": "", "asn": "", "summary": "Локальная сеть"}
     with STATS_LOCK:
         cached = GEO_CACHE.get(ip_str)
     if cached:
         return cached
     schedule_geo_lookup(ip_str)
-    return {"cc": "", "country": "", "city": "", "isp": "", "summary": ""}
+    return {"cc": "", "country": "", "region": "", "city": "", "isp": "", "asn": "", "summary": ""}
+
+
+def _cleanup_ws_tunnels():
+    now = time.time()
+    stale = []
+    with WS_LOCK:
+        for wid, tun in list(WS_TUNNELS.items()):
+            if now - tun.get("last_poll", 0) > 65 or (tun.get("closed") and now - tun.get("closed_at", now) > 15):
+                stale.append(WS_TUNNELS.pop(wid, None))
+    for tun in stale:
+        if tun:
+            _close_ws_tunnel_obj(tun)
 
 
 def stats_autosave_worker():
     while True:
         time.sleep(12)
         save_stats_now(force=False)
+        _cleanup_ws_tunnels()
         now = time.time()
         with STATS_LOCK:
             old_toks = [t for t, info in TOKEN_TO_CLIENT.items() if now - info["ts"] > 7200]
             for t in old_toks:
                 TOKEN_TO_CLIENT.pop(t, None)
-            old_boot = [bk for bk, info in RECENT_BOOTSTRAP.items() if now - info["ts"] > 180]
+            old_boot = [bk for bk, info in RECENT_BOOTSTRAP.items() if now - info["ts"] > 300]
             for bk in old_boot:
                 RECENT_BOOTSTRAP.pop(bk, None)
 
@@ -472,9 +506,10 @@ def _is_loopback_ip(ip_str):
     return ip_str in ("127.0.0.1", "::1", "localhost", "") or ip_str.startswith("127.")
 
 
-def extract_network_info(headers, client_addr, is_tunneled=False, is_ws=False):
+def extract_network_info(headers, client_addr, is_tunneled=False, is_ws=False, is_ws_get_tunnel=False, client_host=""):
     h_lower = {k.lower(): v for k, v in headers.items()}
     pref = SETTINGS.get("real_ip_header", "auto")
+    _, _, pub_host = detect_upstream_from_config()
 
     xff_raw = h_lower.get("x-forwarded-for", "")
     xff_list = [x.strip() for x in xff_raw.split(",") if x.strip()]
@@ -513,30 +548,56 @@ def extract_network_info(headers, client_addr, is_tunneled=False, is_ws=False):
     if not edge_ip and x_real and not _is_loopback_ip(x_real) and x_real != real_ip:
         edge_ip = x_real
 
-    cdn_markers = ("cdn-loop", "cf-ray", "cf-connecting-ip", "x-forwarded-for-y", "via", "x-cdn", "x-yc-cdn")
+    cdn_markers = (
+        "cdn-loop", "cf-ray", "cf-connecting-ip", "x-forwarded-for-y", "via",
+        "x-cdn", "x-yc-cdn", "x-cache", "x-amz-cf-id", "x-edge-ip", "x-fastly-request-id"
+    )
     has_cdn_hdr = any(m in h_lower for m in cdn_markers)
-    via_cdn = bool(edge_ip and edge_ip != real_ip) or has_cdn_hdr
 
-    if is_ws:
+    chost = (client_host or h_lower.get("x-forwarded-host", "") or "").split(":", 1)[0].strip().lower()
+    phost = (pub_host or "").split(":", 1)[0].strip().lower()
+    cdn_doms = set(SETTINGS.get("cdn_domains", ()))
+    host_indicates_cdn = bool(
+        (chost and chost in cdn_doms)
+        or (chost and any(sfx in chost for sfx in (".yccdn.", ".gcdn.", ".cdn.", "cdn.")))
+        or (chost and phost and chost != phost)
+    )
+
+    via_cdn = bool(edge_ip and edge_ip != real_ip) or has_cdn_hdr or host_indicates_cdn or is_ws_get_tunnel
+
+    if is_ws_get_tunnel:
+        transport = "CDN (WS-GET)"
+    elif is_ws:
         transport = "CDN (WS)" if via_cdn else "WebSocket"
     elif via_cdn:
         transport = "CDN (GET)" if is_tunneled else "CDN (HTTPS)"
     else:
         transport = "HTTPS (GET-мост)" if is_tunneled else "HTTPS"
 
-    return real_ip, edge_ip, via_cdn, transport
+    return real_ip, edge_ip, via_cdn, transport, chost or phost
 
 
 def make_client_key(real_ip, ua, did="", bearer_token=""):
+    """
+    Deterministic per-device key:
+    - Reuses active session token mapping if present.
+    - When User-Agent is available, hashes (real_ip + parsed_device_ua) so ephemeral WebView
+      restarts don't create duplicate rows or reset daily traffic quotas, while distinct phones/PCs
+      sharing one Wi-Fi router IP remain separate devices!
+    - Falls back to JS `_did` when User-Agent is completely absent.
+    """
     if bearer_token:
         with STATS_LOCK:
             existing = TOKEN_TO_CLIENT.get(bearer_token)
             if existing and existing.get("key") in CLIENT_STATS:
                 return existing["key"]
-    sig = re.sub(r"[^0-9a-zA-Z_-]", "", (did or "").strip())[:16]
-    if not sig:
-        seed = parse_device_ua(ua) or (ua or "") or real_ip
-        sig = hashlib.sha1(f"{real_ip}:{seed}".encode("utf-8", "replace")).hexdigest()[:8]
+    dev_label = parse_device_ua(ua)
+    if dev_label:
+        sig = hashlib.sha1(f"{real_ip}|{dev_label}".encode("utf-8", "replace")).hexdigest()[:8]
+    elif did:
+        sig = re.sub(r"[^0-9a-zA-Z_-]", "", str(did).strip())[:10]
+    else:
+        sig = hashlib.sha1(f"{real_ip}|unknown".encode("utf-8", "replace")).hexdigest()[:8]
     return f"{real_ip}|{sig}"
 
 
@@ -653,7 +714,6 @@ def evaluate_client_quota(rec, profile_quotas=None, cur_day="", cur_month=""):
 
 
 def check_client_access(real_ip, client_key=""):
-    """Returns (allowed: bool, status_code: int, reason: str)."""
     if real_ip in SETTINGS.get("banned_ips", ()):
         return False, 403, "IP blocked by administrator"
     if client_key and client_key in SETTINGS.get("banned_keys", ()):
@@ -665,12 +725,6 @@ def check_client_access(real_ip, client_key=""):
     with STATS_LOCK:
         if client_key and client_key in CLIENT_STATS:
             rec_copy = dict(CLIENT_STATS[client_key])
-        else:
-            # Check if any banned/exceeded record matches this IP when client_key is not yet resolved
-            for k, r in CLIENT_STATS.items():
-                if r.get("ip") == real_ip and k in SETTINGS.get("banned_keys", ()):
-                    if not client_key:
-                        return False, 403, "Device blocked by administrator"
     if rec_copy:
         qinfo = evaluate_client_quota(rec_copy, profile_quotas=profile_quotas, cur_day=cur_day, cur_month=cur_month)
         if qinfo["quota_exceeded"]:
@@ -707,7 +761,10 @@ def _add_bytes_locked(rec, b_up, b_down, cur_day, cur_month):
     rec["pack_down"] = int(rec.get("pack_down", 0)) + d
 
 
-def begin_client_activity(client_key, real_ip, edge_ip, via_cdn, transport, ua, profile="", bearer_token="", is_new_session=False):
+def begin_client_activity(
+    client_key, real_ip, edge_ip, via_cdn, transport, ua,
+    profile="", bearer_token="", is_new_session=False, client_host=""
+):
     global STATS_DIRTY
     now = time.time()
     cur_day, cur_month = current_day_and_month()
@@ -717,10 +774,14 @@ def begin_client_activity(client_key, real_ip, edge_ip, via_cdn, transport, ua, 
     with STATS_LOCK:
         if not profile and bearer_token and bearer_token in TOKEN_TO_CLIENT:
             profile = TOKEN_TO_CLIENT[bearer_token].get("profile", "")
-        if not profile:
-            boot = RECENT_BOOTSTRAP.get((real_ip, ua_hash))
-            if boot and now - boot["ts"] < 180:
+        boot = RECENT_BOOTSTRAP.get((real_ip, ua_hash)) or RECENT_BOOTSTRAP.get((real_ip, "*"))
+        if boot and now - boot["ts"] < 300:
+            if not profile:
                 profile = boot.get("profile", "")
+            if not client_host:
+                client_host = boot.get("host", "")
+            if boot.get("via_cdn"):
+                via_cdn = True
         if not profile:
             _, profs, _, _ = _load_tproxy_metadata()
             if len(profs) == 1:
@@ -735,7 +796,8 @@ def begin_client_activity(client_key, real_ip, edge_ip, via_cdn, transport, ua, 
                 "device_id": dev_id,
                 "ip": real_ip,
                 "edge_ip": edge_ip,
-                "via_cdn": via_cdn,
+                "host": client_host,
+                "via_cdn": bool(via_cdn),
                 "transport": transport,
                 "device": dev_parsed or f"ID #{dev_id}",
                 "ua": (ua or "")[:240],
@@ -763,7 +825,9 @@ def begin_client_activity(client_key, real_ip, edge_ip, via_cdn, transport, ua, 
             rec["ip"] = real_ip
             if edge_ip:
                 rec["edge_ip"] = edge_ip
-            rec["via_cdn"] = bool(via_cdn or rec.get("via_cdn"))
+            if client_host:
+                rec["host"] = client_host
+            rec["via_cdn"] = bool(via_cdn)
             rec["transport"] = transport
             if dev_parsed:
                 rec["device"] = dev_parsed
@@ -771,7 +835,7 @@ def begin_client_activity(client_key, real_ip, edge_ip, via_cdn, transport, ua, 
                 rec["device"] = f"ID #{dev_id}"
             if ua:
                 rec["ua"] = ua[:240]
-            if profile:
+            if profile and profile != "—":
                 rec["profile"] = profile
             if is_new_session:
                 rec["sessions"] = int(rec.get("sessions", 0)) + 1
@@ -825,8 +889,192 @@ def cleanup_chunks():
             CHUNK_STORE.pop(k, None)
 
 
+# ─── RFC 6455 WebSocket-over-GET Tunnel (makes websocket / websocket-lanes work over Yandex CDN!) ───
+
+def _ws_build_client_frame(payload, opcode=0x2):
+    length = len(payload)
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    mask = os.urandom(4)
+    header.extend(mask)
+    if length > 0:
+        m_rep = (mask * ((length // 4) + 1))[:length]
+        masked = (int.from_bytes(payload, "big") ^ int.from_bytes(m_rep, "big")).to_bytes(length, "big")
+        header.extend(masked)
+    return bytes(header)
+
+
+def _ws_recv_exact(sock, n, prebuf):
+    while len(prebuf) < n:
+        chunk = sock.recv(max(4096, n - len(prebuf)))
+        if not chunk:
+            raise EOFError("WS upstream EOF")
+        prebuf.extend(chunk)
+    out = bytes(prebuf[:n])
+    del prebuf[:n]
+    return out
+
+
+def _ws_reader_loop(tun):
+    sock = tun["sock"]
+    buf = bytearray(tun.get("initial_buf", b""))
+    frag_op = 0
+    frag_data = bytearray()
+    try:
+        while not tun["closed"]:
+            b0, b1 = _ws_recv_exact(sock, 2, buf)
+            fin = (b0 & 0x80) != 0
+            opcode = b0 & 0x0F
+            masked = (b1 & 0x80) != 0
+            plen = b1 & 0x7F
+            if plen == 126:
+                plen = struct.unpack("!H", _ws_recv_exact(sock, 2, buf))[0]
+            elif plen == 127:
+                plen = struct.unpack("!Q", _ws_recv_exact(sock, 8, buf))[0]
+            if plen > 32 * 1024 * 1024:
+                break
+            mask_key = _ws_recv_exact(sock, 4, buf) if masked else None
+            payload = _ws_recv_exact(sock, plen, buf) if plen > 0 else b""
+            if masked and payload:
+                m_rep = (mask_key * ((plen // 4) + 1))[:plen]
+                payload = (int.from_bytes(payload, "big") ^ int.from_bytes(m_rep, "big")).to_bytes(plen, "big")
+
+            if opcode == 0x9:  # PING -> send PONG
+                try:
+                    with tun["send_lock"]:
+                        sock.sendall(_ws_build_client_frame(payload, opcode=0xA))
+                except Exception:
+                    break
+            elif opcode == 0xA:  # PONG
+                continue
+            elif opcode == 0x8:  # CLOSE
+                break
+            elif opcode in (0x1, 0x2):
+                if fin:
+                    with tun["cond"]:
+                        tun["queue"].append((opcode, payload))
+                        tun["queued_bytes"] += len(payload)
+                        tun["cond"].notify_all()
+                else:
+                    frag_op = opcode
+                    frag_data = bytearray(payload)
+            elif opcode == 0x0:
+                frag_data.extend(payload)
+                if fin and frag_op:
+                    msg = bytes(frag_data)
+                    frag_data.clear()
+                    op_done = frag_op
+                    frag_op = 0
+                    with tun["cond"]:
+                        tun["queue"].append((op_done, msg))
+                        tun["queued_bytes"] += len(msg)
+                        tun["cond"].notify_all()
+    except Exception:
+        pass
+    finally:
+        _close_ws_tunnel_obj(tun)
+
+
+def _close_ws_tunnel_obj(tun):
+    with tun["cond"]:
+        was_closed = tun["closed"]
+        tun["closed"] = True
+        tun["closed_at"] = time.time()
+        tun["cond"].notify_all()
+    if not was_closed:
+        try:
+            tun["sock"].close()
+        except Exception:
+            pass
+        ckey = tun.get("client_key", "")
+        if ckey:
+            finish_client_activity(ckey, valid=True)
+
+
+def open_ws_get_tunnel(clean_path, req_headers, client_key, real_ip, edge_ip, transport, ua, profile, client_host, subproto=""):
+    u_host, u_port, pub_host = detect_upstream_from_config()
+    sock = socket.create_connection((u_host, u_port), timeout=10)
+    sock.settimeout(None)
+    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+
+    lines = [
+        f"GET {clean_path} HTTP/1.1",
+        f"Host: {pub_host or req_headers.get('Host', f'{u_host}:{u_port}')}",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Version: 13",
+        f"Sec-WebSocket-Key: {ws_key}",
+    ]
+    if subproto:
+        lines.append(f"Sec-WebSocket-Protocol: {subproto}")
+    for hk in ("Authorization", "Cookie", "User-Agent", "Origin"):
+        hv = req_headers.get(hk) or req_headers.get(hk.lower())
+        if hv:
+            lines.append(f"{hk}: {hv}")
+    lines.append("\r\n")
+    sock.sendall("\r\n".join(lines).encode("utf-8"))
+
+    sock.settimeout(10.0)
+    resp_buf = b""
+    while b"\r\n\r\n" not in resp_buf and len(resp_buf) < 32768:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        resp_buf += chunk
+    sock.settimeout(None)
+
+    hdr_part, _, leftover = resp_buf.partition(b"\r\n\r\n")
+    hdr_text = hdr_part.decode("latin1", "ignore")
+    first_line = hdr_text.split("\r\n", 1)[0]
+    if " 101 " not in first_line:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise RuntimeError(f"Upstream WS rejected: {first_line}")
+
+    neg_proto = ""
+    for line in hdr_text.split("\r\n")[1:]:
+        if line.lower().startswith("sec-websocket-protocol:"):
+            neg_proto = line.split(":", 1)[1].strip()
+            break
+
+    wid = b64u_encode(os.urandom(12))
+    begin_client_activity(
+        client_key, real_ip, edge_ip, True, transport, ua,
+        profile=profile, is_new_session=True, client_host=client_host
+    )
+    tun = {
+        "wid": wid,
+        "sock": sock,
+        "initial_buf": leftover,
+        "client_key": client_key,
+        "real_ip": real_ip,
+        "protocol": neg_proto,
+        "queue": collections.deque(),
+        "queued_bytes": 0,
+        "cond": threading.Condition(),
+        "send_lock": threading.Lock(),
+        "last_poll": time.time(),
+        "closed": False,
+        "closed_at": 0.0
+    }
+    with WS_LOCK:
+        WS_TUNNELS[wid] = tun
+    thr = threading.Thread(target=_ws_reader_loop, args=(tun,), daemon=True)
+    thr.start()
+    return wid, neg_proto
+
+
 def build_js_shim(profile_name="", nonce=""):
-    max_chunk = int(SETTINGS.get("max_chunk", 6500))
+    max_chunk = int(SETTINGS.get("max_chunk", 3800))
     prof_b64 = b64u_encode(profile_name.encode("utf-8")) if profile_name else ""
     open_tag = f'<script nonce="{nonce}">' if nonce else "<script>"
     return open_tag + r"""
@@ -834,8 +1082,10 @@ def build_js_shim(profile_name="", nonce=""):
   if (window.__tproxyCdnShim) return;
   window.__tproxyCdnShim = true;
   var origFetch = window.fetch.bind(window);
+  var OrigWS = window.WebSocket;
   var MAX_CHUNK = """ + str(max_chunk) + r""";
   var PROF_TAG = """ + json.dumps(prof_b64) + r""";
+  var CUR_HOST = (window.location && window.location.hostname) ? window.location.hostname : "";
   var DEV_ID = "";
   try {
     DEV_ID = localStorage.getItem("__tp_did") || "";
@@ -862,9 +1112,12 @@ def build_js_shim(profile_name="", nonce=""):
   }
 
   function toB64u(buf) {
-    var bytes = new Uint8Array(buf);
+    var bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
     var bin = "";
-    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    var step = 0x4000;
+    for (var i = 0; i < bytes.length; i += step) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    }
     return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
 
@@ -880,7 +1133,77 @@ def build_js_shim(profile_name="", nonce=""):
   function metaSuffix() {
     var s = "&_did=" + encodeURIComponent(DEV_ID);
     if (PROF_TAG) s += "&_p=" + encodeURIComponent(PROF_TAG);
+    if (CUR_HOST) s += "&_h=" + encodeURIComponent(CUR_HOST);
     return s;
+  }
+
+  function packCustomHeaders(hdrs) {
+    var map = {};
+    var count = 0;
+    if (!hdrs || !hdrs.forEach) return "";
+    hdrs.forEach(function(v, k) {
+      var kl = k.toLowerCase();
+      if (kl === "authorization" || kl === "content-type" || kl.indexOf("x-") === 0) {
+        map[k] = v;
+        count++;
+      }
+    });
+    if (!count) return "";
+    return toB64u(new TextEncoder().encode(JSON.stringify(map)));
+  }
+
+  async function sendChunkedGet(baseUrl, sep, baseParams, bytes, fwdHeaders, cred) {
+    var b64 = bytes.length ? toB64u(bytes) : "";
+    var chunk = MAX_CHUNK;
+    var finalResp = null;
+    for (var attempt = 0; attempt < 5; attempt++) {
+      var rnd = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      var retrySmaller = false;
+      if (b64.length <= chunk) {
+        var q = baseParams + "&_d=" + encodeURIComponent(b64) + "&_t=" + rnd + metaSuffix();
+        finalResp = await fetchRetry(baseUrl + sep + q, {
+          method: "GET",
+          credentials: cred || "same-origin",
+          cache: "no-store",
+          headers: fwdHeaders
+        });
+        if ((finalResp.status === 414 || finalResp.status === 431) && chunk > 1500) {
+          chunk = Math.max(1500, Math.floor(chunk / 2));
+          continue;
+        }
+        return finalResp;
+      }
+      var cid = rnd;
+      var parts = [];
+      for (var off = 0; off < b64.length; off += chunk) {
+        parts.push(b64.slice(off, off + chunk));
+      }
+      for (var idx = 0; idx < parts.length; idx++) {
+        var cq = baseParams +
+          "&_cid=" + encodeURIComponent(cid) +
+          "&_idx=" + idx +
+          "&_tot=" + parts.length +
+          "&_d=" + encodeURIComponent(parts[idx]) +
+          "&_t=" + rnd + "_" + idx + metaSuffix();
+        finalResp = await fetchRetry(baseUrl + sep + cq, {
+          method: "GET",
+          credentials: cred || "same-origin",
+          cache: "no-store",
+          headers: fwdHeaders
+        });
+        if (finalResp.status === 414 || finalResp.status === 431) {
+          retrySmaller = true;
+          break;
+        }
+        if (idx < parts.length - 1 && !finalResp.ok) return finalResp;
+      }
+      if (retrySmaller && chunk > 1500) {
+        chunk = Math.max(1500, Math.floor(chunk / 2));
+        continue;
+      }
+      return finalResp;
+    }
+    return finalResp;
   }
 
   window.fetch = async function(input, init) {
@@ -893,54 +1216,228 @@ def build_js_shim(profile_name="", nonce=""):
 
     var sep = url.indexOf("?") === -1 ? "?" : "&";
     var rnd = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    var fwdHeaders = new Headers((init && init.headers) || (typeof input === "object" && input.headers) || {});
+    var hdsB64 = packCustomHeaders(fwdHeaders);
+    var hdsParam = hdsB64 ? ("&_hds=" + encodeURIComponent(hdsB64)) : "";
 
     if (method === "GET" || method === "HEAD") {
-      var getInit = Object.assign({}, init || {}, { cache: "no-store" });
-      return origFetch(url + sep + "_t=" + rnd + metaSuffix(), getInit);
+      var getInit = Object.assign({}, init || {}, { cache: "no-store", headers: fwdHeaders });
+      return origFetch(url + sep + "_t=" + rnd + hdsParam + metaSuffix(), getInit);
     }
 
     var rawBody = (init && init.body !== undefined) ? init.body : null;
     var bytes = await bodyToBytes(rawBody);
-    var b64 = bytes.length ? toB64u(bytes) : "";
-
-    var fwdHeaders = new Headers((init && init.headers) || {});
     var ct = fwdHeaders.get("content-type") || "";
-
-    if (b64.length <= MAX_CHUNK) {
-      var q = "_m=" + encodeURIComponent(method) + "&_d=" + encodeURIComponent(b64) + "&_t=" + rnd + metaSuffix();
-      if (ct) q += "&_ct=" + encodeURIComponent(ct);
-      return fetchRetry(url + sep + q, {
-        method: "GET",
-        credentials: (init && init.credentials) || "same-origin",
-        cache: "no-store",
-        headers: fwdHeaders
-      });
-    }
-
-    var cid = rnd;
-    var parts = [];
-    for (var off = 0; off < b64.length; off += MAX_CHUNK) {
-      parts.push(b64.slice(off, off + MAX_CHUNK));
-    }
-    var lastResp = null;
-    for (var idx = 0; idx < parts.length; idx++) {
-      var cq = "_m=" + encodeURIComponent(method) +
-        "&_cid=" + encodeURIComponent(cid) +
-        "&_idx=" + idx +
-        "&_tot=" + parts.length +
-        "&_d=" + encodeURIComponent(parts[idx]) +
-        "&_t=" + rnd + "_" + idx + metaSuffix();
-      if (ct && idx === parts.length - 1) cq += "&_ct=" + encodeURIComponent(ct);
-      lastResp = await fetchRetry(url + sep + cq, {
-        method: "GET",
-        credentials: (init && init.credentials) || "same-origin",
-        cache: "no-store",
-        headers: fwdHeaders
-      });
-      if (idx < parts.length - 1 && !lastResp.ok) return lastResp;
-    }
-    return lastResp;
+    var baseP = "_m=" + encodeURIComponent(method) + hdsParam + (ct ? "&_ct=" + encodeURIComponent(ct) : "");
+    return sendChunkedGet(url, sep, baseP, bytes, fwdHeaders, (init && init.credentials));
   };
+
+  // Hybrid WebSocket: native WS when direct, automatic GET-polling WS tunnel when behind GET-only CDN (e.g. Yandex CDN)
+  if (OrigWS) {
+    var forceGetWs = false;
+    function HybridWebSocket(url, protocols) {
+      var wsStr = String(url);
+      if (wsStr.indexOf("/api/v1/") === -1) {
+        return protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
+      }
+      var self = this;
+      this.url = wsStr;
+      this.readyState = 0; // CONNECTING
+      this.protocol = "";
+      this.extensions = "";
+      this.bufferedAmount = 0;
+      this.binaryType = "blob";
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      var listeners = { open: [], message: [], error: [], close: [] };
+      this.addEventListener = function(t, fn) { if (listeners[t]) listeners[t].push(fn); };
+      this.removeEventListener = function(t, fn) {
+        if (listeners[t]) listeners[t] = listeners[t].filter(function(f){ return f !== fn; });
+      };
+      function emit(t, ev) {
+        var h = self["on" + t];
+        if (typeof h === "function") { try { h.call(self, ev); } catch (e) {} }
+        (listeners[t] || []).slice().forEach(function(fn){ try { fn.call(self, ev); } catch (e) {} });
+      }
+
+      var httpUrl = wsStr.replace(/^wss:/i, "https:").replace(/^ws:/i, "http:");
+      var sep = wsStr.indexOf("?") === -1 ? "?" : "&";
+      var wsUrlWithMeta = wsStr + sep + "_t=" + Date.now().toString(36) + metaSuffix();
+      var nativeWs = null;
+      var wid = "";
+      var sendChain = Promise.resolve();
+      var closedByClient = false;
+
+      function deliverPayload(op, u8) {
+        var outData;
+        if (op === 1) {
+          outData = new TextDecoder().decode(u8);
+        } else if (self.binaryType === "arraybuffer") {
+          outData = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+        } else {
+          outData = new Blob([u8]);
+        }
+        emit("message", { type: "message", data: outData, target: self });
+      }
+
+      async function pollLoop() {
+        var hSep = httpUrl.indexOf("?") === -1 ? "?" : "&";
+        while (self.readyState === 1 && wid && !closedByClient) {
+          try {
+            var rnd = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+            var r = await fetchRetry(httpUrl + hSep + "_ws=poll&_wid=" + encodeURIComponent(wid) + "&_t=" + rnd + metaSuffix(), {
+              method: "GET", cache: "no-store", credentials: "same-origin"
+            });
+            if (!r.ok) {
+              if (r.status === 404 || r.status === 410 || r.status === 403 || r.status === 429) break;
+              await new Promise(function(res){ setTimeout(res, 250); });
+              continue;
+            }
+            var closedHdr = r.headers.get("x-ws-closed") === "1";
+            var buf = new Uint8Array(await r.arrayBuffer());
+            var off = 0;
+            while (off + 5 <= buf.length) {
+              var op = buf[off];
+              var mlen = ((buf[off+1] << 24) >>> 0) + (buf[off+2] << 16) + (buf[off+3] << 8) + buf[off+4];
+              off += 5;
+              if (off + mlen > buf.length) break;
+              deliverPayload(op, buf.subarray(off, off + mlen));
+              off += mlen;
+            }
+            if (closedHdr) break;
+          } catch (e) {
+            await new Promise(function(res){ setTimeout(res, 300); });
+          }
+        }
+        if (self.readyState !== 3) {
+          self.readyState = 3;
+          emit("close", { type: "close", code: 1000, reason: "", wasClean: true, target: self });
+        }
+      }
+
+      async function startGetTunnel() {
+        if (closedByClient) return;
+        forceGetWs = true;
+        try {
+          var hSep = httpUrl.indexOf("?") === -1 ? "?" : "&";
+          var protoStr = Array.isArray(protocols) ? protocols.join(",") : (protocols || "");
+          var q = "_ws=open&_t=" + Date.now().toString(36) + (protoStr ? "&_wsp=" + encodeURIComponent(protoStr) : "") + metaSuffix();
+          var r = await fetchRetry(httpUrl + hSep + q, { method: "GET", cache: "no-store", credentials: "same-origin" });
+          if (!r.ok) throw new Error("WS open failed: " + r.status);
+          var info = await r.json();
+          wid = info.wid || "";
+          self.protocol = info.protocol || "";
+          if (!wid || closedByClient) throw new Error("No wid");
+          self.readyState = 1;
+          emit("open", { type: "open", target: self });
+          pollLoop();
+        } catch (e) {
+          self.readyState = 3;
+          emit("error", { type: "error", target: self });
+          emit("close", { type: "close", code: 1006, reason: "", wasClean: false, target: self });
+        }
+      }
+
+      if (forceGetWs) {
+        startGetTunnel();
+      } else {
+        var opened = false;
+        var fellBack = false;
+        var timer = setTimeout(function() {
+          if (!opened && !fellBack && !closedByClient) {
+            fellBack = true;
+            try { nativeWs.close(); } catch (e) {}
+            nativeWs = null;
+            startGetTunnel();
+          }
+        }, 2200);
+
+        try {
+          nativeWs = protocols !== undefined ? new OrigWS(wsUrlWithMeta, protocols) : new OrigWS(wsUrlWithMeta);
+          nativeWs.binaryType = self.binaryType;
+          nativeWs.onopen = function(ev) {
+            if (fellBack) return;
+            opened = true;
+            clearTimeout(timer);
+            nativeWs.binaryType = self.binaryType;
+            self.protocol = nativeWs.protocol || "";
+            self.readyState = 1;
+            emit("open", ev);
+          };
+          nativeWs.onmessage = function(ev) { if (!fellBack) emit("message", ev); };
+          nativeWs.onerror = function(ev) {
+            if (!opened && !fellBack && !closedByClient) {
+              fellBack = true;
+              clearTimeout(timer);
+              nativeWs = null;
+              startGetTunnel();
+              return;
+            }
+            if (!fellBack) emit("error", ev);
+          };
+          nativeWs.onclose = function(ev) {
+            if (!opened && !fellBack && !closedByClient) {
+              fellBack = true;
+              clearTimeout(timer);
+              nativeWs = null;
+              startGetTunnel();
+              return;
+            }
+            if (!fellBack) {
+              self.readyState = 3;
+              emit("close", ev);
+            }
+          };
+        } catch (e) {
+          clearTimeout(timer);
+          nativeWs = null;
+          startGetTunnel();
+        }
+      }
+
+      this.send = function(data) {
+        if (self.readyState !== 1) throw new Error("WebSocket not open");
+        if (nativeWs) {
+          if (nativeWs.binaryType !== self.binaryType) nativeWs.binaryType = self.binaryType;
+          return nativeWs.send(data);
+        }
+        var isText = typeof data === "string";
+        sendChain = sendChain.then(async function() {
+          if (self.readyState !== 1 || !wid) return;
+          var bytes = await bodyToBytes(data);
+          var hSep = httpUrl.indexOf("?") === -1 ? "?" : "&";
+          var bp = "_ws=send&_wid=" + encodeURIComponent(wid) + "&_op=" + (isText ? "1" : "2");
+          await sendChunkedGet(httpUrl, hSep, bp, bytes, new Headers(), "same-origin");
+        }).catch(function(){});
+      };
+
+      this.close = function(code, reason) {
+        if (self.readyState === 3) return;
+        closedByClient = true;
+        self.readyState = 3;
+        if (nativeWs) {
+          try { nativeWs.close(code || 1000, reason || ""); } catch (e) {}
+          return;
+        }
+        if (wid) {
+          var hSep = httpUrl.indexOf("?") === -1 ? "?" : "&";
+          var w = wid;
+          wid = "";
+          origFetch(httpUrl + hSep + "_ws=close&_wid=" + encodeURIComponent(w) + "&_t=" + Date.now().toString(36) + metaSuffix(), {
+            method: "GET", cache: "no-store", credentials: "same-origin"
+          }).catch(function(){});
+        }
+      };
+    }
+    HybridWebSocket.CONNECTING = 0;
+    HybridWebSocket.OPEN = 1;
+    HybridWebSocket.CLOSING = 2;
+    HybridWebSocket.CLOSED = 3;
+    HybridWebSocket.prototype = OrigWS.prototype;
+    window.WebSocket = HybridWebSocket;
+  }
 })();
 </script>"""
 
@@ -958,6 +1455,19 @@ def _extract_bearer(headers, body_bytes=None):
         except Exception:
             pass
     return ""
+
+
+def _restore_packed_headers(req_headers, qs):
+    if "_hds" in qs and qs["_hds"][0]:
+        try:
+            hmap = json.loads(b64u_decode(qs["_hds"][0]).decode("utf-8", "ignore"))
+            if isinstance(hmap, dict):
+                existing_lower = {k.lower() for k in req_headers.keys()}
+                for hk, hv in hmap.items():
+                    if isinstance(hk, str) and isinstance(hv, str) and hk.lower() not in existing_lower:
+                        req_headers[hk] = hv
+        except Exception:
+            pass
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
@@ -1015,7 +1525,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         skip = {"transfer-encoding", "connection", "content-length"}
         if force_no_cache:
-            skip.update({"cache-control", "pragma", "expires"})
+            skip.update({"cache-control", "pragma", "expires", "surrogate-control", "x-accel-expires"})
         for k, v in resp_headers:
             if k.lower() in skip:
                 continue
@@ -1023,21 +1533,136 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if force_no_cache:
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
             self.send_header("Pragma", "no-cache")
+            self.send_header("Surrogate-Control", "no-store")
+            self.send_header("X-Accel-Expires", "0")
         self.send_header("Content-Length", str(len(resp_body)))
         self.end_headers()
         if resp_body:
             self.wfile.write(resp_body)
 
+    def _handle_ws_get_tunnel(self, parsed, qs, real_ip, edge_ip, transport, ua, ckey, prof_from_q, client_host):
+        ws_act = qs["_ws"][0].lower()
+        SHIM_WS_PARAMS = ("_ws", "_wid", "_wsp", "_op", "_d", "_t", "_cid", "_idx", "_tot", "_did", "_p", "_h", "_hds")
+
+        if ws_act == "open":
+            clean_q = {k: v for k, v in qs.items() if k not in SHIM_WS_PARAMS}
+            q_str = urlencode(clean_q, doseq=True)
+            clean_path = f"{parsed.path}?{q_str}" if q_str else parsed.path
+            req_headers = dict(self.headers)
+            _restore_packed_headers(req_headers, qs)
+            subproto = qs.get("_wsp", [""])[0]
+            try:
+                wid, neg_proto = open_ws_get_tunnel(
+                    clean_path, req_headers, ckey, real_ip, edge_ip,
+                    transport, ua, prof_from_q, client_host, subproto=subproto
+                )
+                payload = json.dumps({"ok": True, "wid": wid, "protocol": neg_proto}).encode("utf-8")
+                self._send_response(200, [("Content-Type", "application/json")], payload, force_no_cache=True)
+            except Exception as exc:
+                err_b = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+                self._send_response(502, [("Content-Type", "application/json")], err_b, force_no_cache=True)
+            return
+
+        wid = qs.get("_wid", [""])[0]
+        with WS_LOCK:
+            tun = WS_TUNNELS.get(wid)
+        if not tun:
+            self._send_response(410, [("Content-Type", "application/json"), ("X-WS-Closed", "1")], b'{"error":"ws_gone"}', force_no_cache=True)
+            return
+
+        tun["last_poll"] = time.time()
+
+        if ws_act == "send":
+            chunk_data = b64u_decode(qs.get("_d", [""])[0])
+            if "_cid" in qs and "_idx" in qs and "_tot" in qs:
+                cleanup_chunks()
+                cid = f"ws:{wid}:{qs['_cid'][0]}"
+                idx = int(qs["_idx"][0])
+                tot = int(qs["_tot"][0])
+                with CHUNK_LOCK:
+                    entry = CHUNK_STORE.setdefault(cid, {"ts": time.time(), "parts": {}, "tot": tot})
+                    entry["ts"] = time.time()
+                    entry["parts"][idx] = chunk_data
+                    if len(entry["parts"]) < tot:
+                        self._send_response(202, [("Content-Type", "application/json")], b'{"chunk":"ok"}', force_no_cache=True)
+                        return
+                    full_data = b"".join(entry["parts"][i] for i in range(tot))
+                    CHUNK_STORE.pop(cid, None)
+            else:
+                full_data = chunk_data
+
+            opcode = 0x1 if qs.get("_op", ["2"])[0] == "1" else 0x2
+            try:
+                frame = _ws_build_client_frame(full_data, opcode=opcode)
+                with tun["send_lock"]:
+                    tun["sock"].sendall(frame)
+                add_streaming_bytes(tun["client_key"], bytes_up=len(full_data))
+                self._send_response(200, [("Content-Type", "application/json")], b'{"ok":true}', force_no_cache=True)
+            except Exception:
+                _close_ws_tunnel_obj(tun)
+                self._send_response(410, [("Content-Type", "application/json"), ("X-WS-Closed", "1")], b'{"error":"closed"}', force_no_cache=True)
+            return
+
+        if ws_act == "poll":
+            batch = bytearray()
+            is_closed = False
+            with tun["cond"]:
+                if not tun["queue"] and not tun["closed"]:
+                    tun["cond"].wait(timeout=18.0)
+                while tun["queue"] and len(batch) < 1048576:
+                    op, msg = tun["queue"].popleft()
+                    tun["queued_bytes"] = max(0, tun["queued_bytes"] - len(msg))
+                    batch.append(1 if op == 0x1 else 2)
+                    batch.extend(struct.pack("!I", len(msg)))
+                    batch.extend(msg)
+                is_closed = tun["closed"] and not tun["queue"]
+
+            if batch:
+                add_streaming_bytes(tun["client_key"], bytes_down=len(batch))
+            else:
+                add_streaming_bytes(tun["client_key"], 0, 0)
+            hdrs = [("Content-Type", "application/octet-stream")]
+            if is_closed:
+                hdrs.append(("X-WS-Closed", "1"))
+                with WS_LOCK:
+                    WS_TUNNELS.pop(wid, None)
+            self._send_response(200, hdrs, bytes(batch), force_no_cache=True)
+            return
+
+        if ws_act == "close":
+            with WS_LOCK:
+                WS_TUNNELS.pop(wid, None)
+            _close_ws_tunnel_obj(tun)
+            self._send_response(200, [("Content-Type", "application/json")], b'{"ok":true}', force_no_cache=True)
+            return
+
+        self.send_error(400, "Unknown ws action")
+
     def _handle_websocket(self):
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        did = qs.get("_did", [""])[0]
+        client_host_q = qs.get("_h", [""])[0]
+        prof_from_q = ""
+        if "_p" in qs and qs["_p"][0]:
+            try:
+                prof_from_q = b64u_decode(qs["_p"][0]).decode("utf-8", "ignore")
+            except Exception:
+                prof_from_q = ""
+
         ua = self.headers.get("User-Agent", "")
-        real_ip, edge_ip, via_cdn, transport = extract_network_info(
-            self.headers, self.client_address, is_tunneled=False, is_ws=True
+        real_ip, edge_ip, via_cdn, transport, chost = extract_network_info(
+            self.headers, self.client_address, is_tunneled=False, is_ws=True, client_host=client_host_q
         )
-        client_key = make_client_key(real_ip, ua)
+        client_key = make_client_key(real_ip, ua, did=did)
         allowed, code, reason = check_client_access(real_ip, client_key)
         if not allowed:
             self.send_error(code, reason)
             return
+
+        clean_q = {k: v for k, v in qs.items() if k not in ("_t", "_did", "_p", "_h", "_hds")}
+        q_str = urlencode(clean_q, doseq=True)
+        fwd_ws_path = f"{parsed.path}?{q_str}" if q_str else parsed.path
 
         u_host, u_port, pub_host = detect_upstream_from_config()
         upstream_sock = None
@@ -1045,7 +1670,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         last_quota_chk = time.time()
         try:
             upstream_sock = socket.create_connection((u_host, u_port), timeout=10)
-            req_lines = [f"GET {self.path} HTTP/1.1"]
+            req_lines = [f"GET {fwd_ws_path} HTTP/1.1"]
             skip_hdrs = {
                 "host", "x-forwarded-host", "x-host", "forwarded", "x-forwarded-for",
                 "x-real-ip", "x-forwarded-for-y", "x-forwarded-proto", "via", "cdn-loop"
@@ -1073,7 +1698,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 return
 
             begin_client_activity(
-                client_key, real_ip, edge_ip, via_cdn, transport, ua, is_new_session=True
+                client_key, real_ip, edge_ip, via_cdn, transport, ua,
+                profile=prof_from_q, is_new_session=True, client_host=chost
             )
             started_tracking = True
             hdr_end = resp_buf.find(b"\r\n\r\n")
@@ -1128,32 +1754,46 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query, keep_blank_values=True)
+        is_ws_get = (method == "GET" and "_ws" in qs)
         is_tunneled = (method == "GET" and "_m" in qs)
         is_api = "/api/v1/" in parsed.path
         has_bridge_q = "bridge" in qs
 
-        ua = self.headers.get("User-Agent", "")
-        real_ip, edge_ip, via_cdn, transport = extract_network_info(
-            self.headers, self.client_address, is_tunneled=is_tunneled, is_ws=False
-        )
-
         did = qs.get("_did", [""])[0]
+        client_host_q = qs.get("_h", [""])[0]
         prof_from_q = ""
         if "_p" in qs and qs["_p"][0]:
             try:
                 prof_from_q = b64u_decode(qs["_p"][0]).decode("utf-8", "ignore")
             except Exception:
                 prof_from_q = ""
-        bearer_in = _extract_bearer(self.headers)
-        ckey = make_client_key(real_ip, ua, did=did, bearer_token=bearer_in) if (is_api or has_bridge_q or is_tunneled) else ""
 
-        if is_api or has_bridge_q or is_tunneled:
-            allowed, code, reason = check_client_access(real_ip, ckey if is_api else "")
+        ua = self.headers.get("User-Agent", "")
+        real_ip, edge_ip, via_cdn, transport, chost = extract_network_info(
+            self.headers, self.client_address,
+            is_tunneled=is_tunneled, is_ws=False,
+            is_ws_get_tunnel=is_ws_get, client_host=client_host_q
+        )
+
+        req_headers_for_auth = dict(self.headers)
+        _restore_packed_headers(req_headers_for_auth, qs)
+        bearer_in = _extract_bearer(req_headers_for_auth)
+        ckey = make_client_key(real_ip, ua, did=did, bearer_token=bearer_in) if (is_api or has_bridge_q or is_tunneled or is_ws_get) else ""
+
+        if is_api or has_bridge_q or is_tunneled or is_ws_get:
+            allowed, code, reason = check_client_access(real_ip, ckey if (is_api or is_ws_get) else "")
             if not allowed:
-                self._send_response(code, [("Content-Type", "text/plain; charset=utf-8")], reason.encode("utf-8"), force_no_cache=True)
+                hdrs = [("Content-Type", "text/plain; charset=utf-8")]
+                if is_ws_get:
+                    hdrs.append(("X-WS-Closed", "1"))
+                self._send_response(code, hdrs, reason.encode("utf-8"), force_no_cache=True)
                 return
 
-        SHIM_PARAMS = ("_m", "_d", "_t", "_cid", "_idx", "_tot", "_ct", "_did", "_p")
+        if is_ws_get:
+            self._handle_ws_get_tunnel(parsed, qs, real_ip, edge_ip, transport, ua, ckey, prof_from_q, chost)
+            return
+
+        SHIM_PARAMS = ("_m", "_d", "_t", "_cid", "_idx", "_tot", "_ct", "_did", "_p", "_h", "_hds")
 
         if is_tunneled:
             target_method = qs["_m"][0].upper()
@@ -1183,7 +1823,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             q_str = urlencode(clean_q, doseq=True)
             target_path = f"{parsed.path}?{q_str}" if q_str else parsed.path
 
-            req_headers = dict(self.headers)
+            req_headers = dict(req_headers_for_auth)
             if "_ct" in qs and qs["_ct"][0]:
                 req_headers["Content-Type"] = qs["_ct"][0]
 
@@ -1192,7 +1832,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if track_key:
                 begin_client_activity(
                     track_key, real_ip, edge_ip, via_cdn, transport, ua,
-                    profile=prof_from_q, bearer_token=bearer_in, is_new_session=is_new_sess
+                    profile=prof_from_q, bearer_token=bearer_in,
+                    is_new_session=is_new_sess, client_host=chost
                 )
             try:
                 status, r_headers, r_body = self._forward(target_method, target_path, req_headers, full_body)
@@ -1202,7 +1843,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 raise
 
             if track_key:
-                tok_out = bearer_in or (_extract_bearer({}, r_body) if is_new_sess else "")
+                tok_out = bearer_in
+                if is_new_sess:
+                    for hk, hv in r_headers:
+                        if hk.lower() == "x-session-token" and hv:
+                            tok_out = hv.strip()[:80]
+                            break
+                    if not tok_out:
+                        tok_out = _extract_bearer({}, r_body)
                 is_valid = 200 <= status < 300
                 finish_client_activity(
                     track_key, bytes_up=len(full_body), bytes_down=len(r_body),
@@ -1214,8 +1862,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or "0")
         body = self.rfile.read(length) if length > 0 else None
 
-        if any(k in qs for k in ("_t", "_did", "_p")):
-            clean_q = {k: v for k, v in qs.items() if k not in ("_t", "_did", "_p")}
+        if any(k in qs for k in ("_t", "_did", "_p", "_h", "_hds")):
+            clean_q = {k: v for k, v in qs.items() if k not in ("_t", "_did", "_p", "_h", "_hds")}
             q_str = urlencode(clean_q, doseq=True)
             fwd_path = f"{parsed.path}?{q_str}" if q_str else parsed.path
         else:
@@ -1226,17 +1874,23 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if track_key:
             begin_client_activity(
                 track_key, real_ip, edge_ip, via_cdn, transport, ua,
-                profile=prof_from_q, bearer_token=bearer_in, is_new_session=is_new_sess
+                profile=prof_from_q, bearer_token=bearer_in,
+                is_new_session=is_new_sess, client_host=chost
             )
         try:
-            status, r_headers, r_body = self._forward(method, fwd_path, dict(self.headers), body)
+            status, r_headers, r_body = self._forward(method, fwd_path, req_headers_for_auth, body)
         except Exception:
             if track_key:
                 finish_client_activity(track_key, valid=False)
             raise
 
         if track_key:
-            tok_out = bearer_in or (_extract_bearer({}, r_body) if is_new_sess else "")
+            tok_out = bearer_in
+            if is_new_sess:
+                for hk, hv in r_headers:
+                    if hk.lower() == "x-session-token" and hv:
+                        tok_out = hv.strip()[:80]
+                        break
             finish_client_activity(
                 track_key, bytes_up=len(body) if body else 0, bytes_down=len(r_body),
                 bearer_token=tok_out, valid=(200 <= status < 300)
@@ -1254,7 +1908,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
             ua_hash = hashlib.sha1((ua or "").encode("utf-8", "replace")).hexdigest()[:10]
             schedule_geo_lookup(real_ip)
             with STATS_LOCK:
-                RECENT_BOOTSTRAP[(real_ip, ua_hash)] = {"profile": matched_prof, "ts": time.time()}
+                boot_entry = {"profile": matched_prof, "host": chost, "via_cdn": via_cdn, "ts": time.time()}
+                RECENT_BOOTSTRAP[(real_ip, ua_hash)] = boot_entry
+                RECENT_BOOTSTRAP[(real_ip, "*")] = boot_entry
 
             nonce = ""
             for k, v in r_headers:
@@ -1312,6 +1968,9 @@ def build_stats_snapshot():
     online_devices = 0
     online_ips = set()
     online_cdn = 0
+    online_direct = 0
+    total_cdn_seen = 0
+    total_direct_seen = 0
     total_down = 0
     total_up = 0
     today_down = 0
@@ -1330,6 +1989,12 @@ def build_stats_snapshot():
         is_online = (in_flight > 0) or ((now - last_seen) <= ttl)
         ip = rec.get("ip", "")
         prof = rec.get("profile") or "—"
+        via_cdn = bool(rec.get("via_cdn"))
+
+        if via_cdn:
+            total_cdn_seen += 1
+        else:
+            total_direct_seen += 1
 
         qinfo = evaluate_client_quota(rec, profile_quotas=profile_quotas, cur_day=cur_day, cur_month=cur_month)
         usage = qinfo["usage"]
@@ -1348,12 +2013,14 @@ def build_stats_snapshot():
             online_devices += 1
             if ip:
                 online_ips.add(ip)
-            if rec.get("via_cdn"):
+            if via_cdn:
                 online_cdn += 1
+            else:
+                online_direct += 1
 
         if prof and prof != "—":
             ps = profile_traffic.setdefault(prof, {
-                "online_devices": 0, "total_devices": 0,
+                "online_devices": 0, "online_cdn": 0, "online_direct": 0, "total_devices": 0,
                 "bytes_down": 0, "bytes_up": 0,
                 "day_down": 0, "day_up": 0,
                 "ips": []
@@ -1365,6 +2032,10 @@ def build_stats_snapshot():
             ps["day_up"] += d_up
             if is_online:
                 ps["online_devices"] += 1
+                if via_cdn:
+                    ps["online_cdn"] += 1
+                else:
+                    ps["online_direct"] += 1
                 if ip and ip not in ps["ips"]:
                     ps["ips"].append(ip)
 
@@ -1380,11 +2051,15 @@ def build_stats_snapshot():
             "label": qinfo["label"],
             "ip": ip,
             "edge_ip": rec.get("edge_ip", ""),
+            "host": rec.get("host", "") or pub_host,
             "geo": geo.get("summary", ""),
             "geo_cc": geo.get("cc", ""),
+            "geo_country": geo.get("country", ""),
+            "geo_region": geo.get("region", ""),
             "geo_city": geo.get("city", ""),
             "geo_isp": geo.get("isp", ""),
-            "via_cdn": bool(rec.get("via_cdn")),
+            "geo_asn": geo.get("asn", ""),
+            "via_cdn": via_cdn,
             "transport": rec.get("transport", "HTTPS"),
             "device": dev_name,
             "has_ua": bool(ua_str.strip()),
@@ -1430,6 +2105,9 @@ def build_stats_snapshot():
         "online_devices": online_devices,
         "online_ips": len(online_ips),
         "online_cdn": online_cdn,
+        "online_direct": online_direct,
+        "total_cdn_seen": total_cdn_seen,
+        "total_direct_seen": total_direct_seen,
         "total_devices_seen": len(clients_out),
         "total_bytes_down": total_down,
         "total_bytes_up": total_up,
@@ -1446,6 +2124,7 @@ def build_stats_snapshot():
             "session_ttl_sec": SETTINGS["session_ttl_sec"],
             "default_quota_bytes": SETTINGS["default_quota_bytes"],
             "default_quota_period": SETTINGS["default_quota_period"],
+            "cdn_domains": SETTINGS["cdn_domains"],
             "banned_ips": SETTINGS["banned_ips"],
             "banned_keys": SETTINGS["banned_keys"]
         },
@@ -1526,6 +2205,8 @@ class AdminApiHandler(BaseHTTPRequestHandler):
                         SETTINGS["default_quota_period"] = per
                 if SETTINGS["default_quota_period"] == "unlimited":
                     SETTINGS["default_quota_bytes"] = 0
+                if "cdn_domains" in data and isinstance(data["cdn_domains"], list):
+                    SETTINGS["cdn_domains"] = sorted(set(str(x).strip().lower() for x in data["cdn_domains"] if str(x).strip()))
                 if "banned_ips" in data and isinstance(data["banned_ips"], list):
                     SETTINGS["banned_ips"] = sorted(set(str(x).strip() for x in data["banned_ips"] if str(x).strip()))
                 if "banned_keys" in data and isinstance(data["banned_keys"], list):

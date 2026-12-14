@@ -24,6 +24,12 @@ body{background:var(--bg);color:var(--text);font-size:14px;line-height:1.5;overf
 ::-webkit-scrollbar-thumb{background:#263042;border-radius:4px}
 @keyframes tabFadeIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .tab-content{animation:tabFadeIn .22s cubic-bezier(.16,1,.3,1)}
+@keyframes cdnRowIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.cdn-row-anim{animation:cdnRowIn .2s cubic-bezier(.16,1,.3,1) both}
+.ip-value{cursor:pointer;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;border-bottom:1px dashed #475166;transition:color .15s,border-color .15s;user-select:none}
+.ip-value:hover{color:#93c5fd;border-color:#60a5fa}
+.ip-value.revealed{color:#fff;border-bottom-color:#334155}
+@media(prefers-reduced-motion:reduce){.cdn-row-anim{animation:none}.ip-value{transition:none}}
 .chart-wrap{position:relative;width:100%;height:210px;background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 12px;margin-bottom:16px}
 .chart-wrap canvas{width:100%;height:100%;display:block}
 .gf-grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px;margin-bottom:18px}
@@ -500,7 +506,7 @@ small{color:var(--text-faint);font-size:11px}
             <div class="card-header">
               <div>
                 <h2 class="card-title"><svg class="icon"><use href="#i-users"/></svg>Подключённые устройства, Гео, IP и остаток трафика</h2>
-                <p class="card-hint">Нажмите <strong>⚙</strong> у любого устройства, чтобы задать ему индивидуальный лимит (МБ/ГБ), подписать имя, снять ограничение (<code>∞</code>) или заблокировать.</p>
+                <p class="card-hint">Нажмите <strong>⚙</strong> у любого устройства, чтобы задать ему индивидуальный лимит (МБ/ГБ), подписать имя, снять ограничение (<code>∞</code>) или заблокировать. IP по умолчанию скрыт — нажмите на него, чтобы показать полностью.</p>
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
                 <button class="btn btn-secondary btn-sm" onclick="loadCdn()"><svg class="icon" style="width:13px;height:13px"><use href="#i-refresh"/></svg>Обновить</button>
@@ -513,15 +519,16 @@ small{color:var(--text-faint);font-size:11px}
             <div id="cdnSummaryPills" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;"></div>
 
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;align-items:center;">
-              <select id="cdnFilterMode" onchange="renderCdnTables()" style="width:auto;min-width:185px;">
+              <select id="cdnFilterMode" onchange="state.cdnPage=1; renderCdnTables()" style="width:auto;min-width:185px;">
                 <option value="all">Все устройства</option>
                 <option value="online">Только онлайн сейчас</option>
                 <option value="exceeded">Исчерпали лимит</option>
                 <option value="heavy">Много скачали (&gt; 100 МБ)</option>
                 <option value="cdn">Только через CDN</option>
+                <option value="direct">Только напрямую (без CDN)</option>
                 <option value="banned">Заблокированные</option>
               </select>
-              <input type="text" id="cdnSearchInput" oninput="renderCdnTables()" placeholder="Поиск по IP, Гео, ID устройства, модели, User-Agent или профилю..." style="flex:1;min-width:220px;">
+              <input type="text" id="cdnSearchInput" oninput="state.cdnPage=1; renderCdnTables()" placeholder="Поиск по IP, Гео, ID устройства, модели, User-Agent или профилю..." style="flex:1;min-width:220px;">
             </div>
 
             <div class="table-container">
@@ -541,6 +548,7 @@ small{color:var(--text-faint);font-size:11px}
                 </tbody>
               </table>
             </div>
+            <div id="cdnFullPager"></div>
           </div>
 
           <div class="card">
@@ -561,9 +569,9 @@ small{color:var(--text-faint);font-size:11px}
 
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:16px;">
               <div class="form-group" style="margin-bottom:0;">
-                <label>Размер GET-чанка (байт, 1500–14000)</label>
-                <input type="number" id="cdnMaxChunk" min="1500" max="14000" value="6500">
-                <small>По умолчанию 6500 (оптимально для Yandex CDN). Уменьшите до 3500, если CDN режет длинные URL.</small>
+                <label>Размер GET-чанка (байт, безопасно ≤ 3800)</label>
+                <input type="number" id="cdnMaxChunk" min="1500" max="14000" value="3800">
+                <small>Для Yandex CDN ставьте 3800. Больше 3800 часто ломает CDN: URL длиннее 4 КБ режется с 414 URI Too Long, хотя прямое подключение работает.</small>
               </div>
               <div class="form-group" style="margin-bottom:0;">
                 <label>Заголовок реального IP за CDN</label>
@@ -575,6 +583,11 @@ small{color:var(--text-faint);font-size:11px}
                   <option value="X-Real-IP">X-Real-IP</option>
                 </select>
                 <small>Автоматически извлекает реальный IP пользователя, а не IP edge-сервера CDN.</small>
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label>CDN-домены (через запятую)</label>
+                <input type="text" id="cdnDomains" placeholder="cdn.example.com, abcdef.cdn.yandexcloud.net">
+                <small>Помогает точно отличать подключения через CDN от прямых и вести раздельные счётчики.</small>
               </div>
               <div class="form-group" style="margin-bottom:0;">
                 <label>Таймаут статуса «Онлайн» (сек)</label>
@@ -644,7 +657,7 @@ small{color:var(--text-faint);font-size:11px}
               <div style="color:#fff;font-weight:600;margin-bottom:6px;font-size:13px;">Как получить тег:</div>
               <ol style="color:var(--text-dim);font-size:12.5px;margin-left:18px;line-height:1.7;">
                 <li>Откройте бота <a href="https://t.me/MTProxybot" target="_blank" style="color:var(--info);">@MTProxybot</a> в Telegram и отправьте <code>/newproxy</code>.</li>
-                <li>Укажите IP или домен сервера (который выходит в Telegram) и порт <code>443</code>.</li>
+                <li>Укажите публичный IP или домен <strong>выходного</strong> сервера, который реально соединяется с Telegram (обычно это ваш VPS с MTProxy), и порт <code>9067</code>. CDN-домен сюда <strong>не</strong> вписывайте — он нужен только для клиентских ссылок.</li>
                 <li>Укажите 32-hex секрет любого устройства (<strong>без</strong> первых двух букв <code>dd</code>).</li>
                 <li>Вставьте полученный 32-символьный <strong>прокси-тег</strong> ниже и сохраните.</li>
               </ol>
@@ -1106,7 +1119,7 @@ small{color:var(--text-faint);font-size:11px}
 </div>
 
 <script>
-let state = { hostname: window.location.hostname, profiles: [], cdn: null, currentTab: "clientsTab", onlyErrors: false, refreshTimer: null };
+let state = { hostname: window.location.hostname, profiles: [], cdn: null, currentTab: "clientsTab", onlyErrors: false, refreshTimer: null, cdnIndex: {}, cdnRevealed: {}, cdnPage: 1, cdnPageSize: 50 };
 const tabTitles = { clientsTab:"Устройства", cdnTab:"CDN, подключённые IP и трафик", camouflageTab:"Сайт-маскировка", promoTab:"Спонсорский канал", metricsTab:"Статистика", logsTab:"Логи сервера", warpTab:"WARP", xrayTab:"Xray Роутинг", configTab:"JSON Конфиг" };
 
 function formatBytes(val){
@@ -1345,7 +1358,9 @@ async function loadProfiles(){
         const onlineNum = Math.max(cdnDevs, sessCnt);
         let activeText = `<span class="badge badge-neutral"><span class="dot"></span>0</span>`;
         if (onlineNum > 0) {
-          const sub = (cdnDevs > 0 && sessCnt > 0 && cdnDevs !== sessCnt) ? `${cdnDevs} устр. (${sessCnt} сесс.)` : `${onlineNum} онлайн`;
+          const cdnDirect = Number(p.cdn_online_direct || 0);
+          const splitTxt = (cdnDevs || cdnDirect) ? ` · CDN ${cdnDevs} / прямой ${cdnDirect}` : "";
+          const sub = (cdnDevs > 0 && sessCnt > 0 && cdnDevs !== sessCnt) ? `${cdnDevs} устр. (${sessCnt} сесс.)${splitTxt}` : `${onlineNum} онлайн${splitTxt}`;
           activeText = `<span class="badge badge-success"><span class="dot"></span>${sub}</span>`;
         }
         let routeBadge = `<span class="badge badge-neutral" style="margin-left:4px;">Прямой</span>`;
@@ -1380,6 +1395,7 @@ async function loadProfiles(){
             </div></td>
           <td style="text-align:right;"><div style="display:inline-flex;gap:4px;">
               <button class="btn btn-primary btn-sm" onclick="openQrModal('${escapeHtml(p.name)}', '${p.link_https}', '${p.link_tg}')"><svg class="icon" style="width:13px;height:13px"><use href="#i-qr"/></svg></button>
+              ${p.link_https_cdn ? `<button class="btn btn-secondary btn-sm" title="QR-ссылка через CDN-домен" onclick="openQrModal('${escapeHtml(p.name)} (CDN)', '${p.link_https_cdn}', '${p.link_tg_cdn}')"><svg class="icon" style="width:13px;height:13px"><use href="#i-globe"/></svg></button>` : ""}
               <button class="btn btn-secondary btn-sm" onclick="openEditClientModal('${pEncoded}')"><svg class="icon" style="width:13px;height:13px"><use href="#i-edit"/></svg></button>
               <button class="btn btn-danger btn-sm" onclick="deleteClient('${escapeHtml(p.name)}')"><svg class="icon" style="width:13px;height:13px"><use href="#i-trash"/></svg></button>
             </div></td>
@@ -1412,6 +1428,148 @@ function renderClientStatusBadge(c){
   return `<span class="badge badge-neutral">${escapeHtml(formatAgo(c.ago_sec))}</span>`;
 }
 
+function maskIp(ip){
+  const s = String(ip || "").trim();
+  if (!s) return "—";
+  if (s.includes(":")) {
+    const parts = s.split(":");
+    return parts.slice(0, 2).join(":") + ":••••";
+  }
+  const parts = s.split(".");
+  if (parts.length === 4) return `${parts[0]}.${parts[1]}.•••.•••`;
+  return s.length > 4 ? s.slice(0, 4) + "••••" : "••••";
+}
+
+function ipRevealKey(c){
+  return c.key || c.ip || "";
+}
+
+function isIpRevealed(c){
+  const key = ipRevealKey(c);
+  return !!(state.cdnRevealed && state.cdnRevealed[key]);
+}
+
+function renderIpCode(c){
+  const key = ipRevealKey(c);
+  const keyAttr = escapeHtml(key);
+  const full = String(c.ip || "");
+  const revealed = isIpRevealed(c);
+  const title = revealed ? "Нажмите, чтобы скрыть IP" : "Нажмите, чтобы показать полный IP";
+  return `<code class="ip-value${revealed ? " revealed" : ""}" data-iptip="${keyAttr}" data-reveal-key="${keyAttr}" title="${title}">${escapeHtml(revealed ? full : maskIp(full))}</code>`;
+}
+
+function revealAllIps(value){
+  const all = (state.cdn && state.cdn.clients) || [];
+  state.cdnRevealed = state.cdnRevealed || {};
+  all.forEach(c => { state.cdnRevealed[ipRevealKey(c)] = !!value; });
+  const tip = document.getElementById("ipFloatTip");
+  if (tip) tip.style.display = "none";
+  renderCdnTables();
+}
+
+function ipTipHtml(c){
+  const revealed = isIpRevealed(c);
+  const rows = [
+    ["IP", revealed ? c.ip : maskIp(c.ip) + " · нажмите на IP"], ["Страна", [c.geo_country, c.geo_cc].filter(Boolean).join(" / ")],
+    ["Регион", c.geo_region], ["Город", c.geo_city], ["Провайдер", c.geo_isp], ["ASN", c.geo_asn],
+    ["Маршрут", c.via_cdn ? "Через CDN" : "Напрямую"], ["Транспорт", c.transport],
+    ["CDN Edge", c.edge_ip ? (revealed ? c.edge_ip : maskIp(c.edge_ip)) : ""], ["Домен входа", c.host], ["ID устройства", "#" + (c.device_id || "—")],
+    ["Устройство", c.device], ["User-Agent", c.ua], ["Сессий", c.sessions], ["Запросов", c.requests],
+    ["Первый вход", c.first_seen ? new Date(c.first_seen*1000).toLocaleString("ru-RU") : ""],
+    ["Активность", formatAgo(c.ago_sec)]
+  ].filter(r => r[1] !== undefined && r[1] !== null && String(r[1]).trim() !== "");
+  return rows.map(r => `<div style="display:flex;gap:10px;justify-content:space-between;"><span style="color:#7c8599;white-space:nowrap;">${escapeHtml(r[0])}</span><span style="color:#fff;text-align:right;word-break:break-all;">${escapeHtml(String(r[1]))}</span></div>`).join("");
+}
+
+(function initIpTip(){
+  const tip = document.createElement("div");
+  tip.id = "ipFloatTip";
+  tip.style.cssText = "position:fixed;z-index:200;display:none;max-width:380px;background:rgba(20,23,31,.97);border:1px solid #2f374a;border-radius:9px;padding:10px 12px;font-size:12px;line-height:1.55;box-shadow:0 16px 36px rgba(0,0,0,.7);pointer-events:none;";
+  document.addEventListener("DOMContentLoaded", () => document.body.appendChild(tip));
+  if (document.body) document.body.appendChild(tip);
+  document.addEventListener("click", e => {
+    const el = e.target.closest && e.target.closest("[data-reveal-key]");
+    if (!el) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const key = el.getAttribute("data-reveal-key");
+    state.cdnRevealed = state.cdnRevealed || {};
+    state.cdnRevealed[key] = !state.cdnRevealed[key];
+    tip.style.display = "none";
+    renderCdnTables();
+  }, true);
+  document.addEventListener("mouseover", e => {
+    const el = e.target.closest && e.target.closest("[data-iptip]");
+    if (!el) { tip.style.display = "none"; return; }
+    const c = (state.cdnIndex || {})[el.getAttribute("data-iptip")];
+    if (!c) return;
+    tip.innerHTML = ipTipHtml(c);
+    tip.style.display = "block";
+    const r = el.getBoundingClientRect();
+    let left = r.left, top = r.bottom + 6;
+    const tw = tip.offsetWidth, th = tip.offsetHeight;
+    if (left + tw > window.innerWidth - 8) left = window.innerWidth - tw - 8;
+    if (top + th > window.innerHeight - 8) top = r.top - th - 6;
+    tip.style.left = Math.max(8, left) + "px";
+    tip.style.top = Math.max(8, top) + "px";
+  });
+})();
+
+function toggleCdnRow(key){
+  state.cdnExpanded = state.cdnExpanded || {};
+  state.cdnExpanded[key] = !state.cdnExpanded[key];
+  renderCdnTables();
+}
+
+function setCdnPage(p){ state.cdnPage = p; renderCdnTables(); }
+
+function renderCompactRows(list){
+  return list.map(c => {
+    const k = c.key || "";
+    const kAttr = escapeHtml(k);
+    const open = (state.cdnExpanded || {})[k];
+    const routeChip = c.via_cdn
+      ? `<span class="badge badge-info" style="padding:1px 6px;font-size:10.5px;">CDN</span>`
+      : `<span class="badge badge-neutral" style="padding:1px 6px;font-size:10.5px;">Прямой</span>`;
+    const name = c.label || c.device || ("#" + c.device_id);
+    const qShort = (c.quota_bytes > 0 && c.quota_period !== "unlimited")
+      ? (c.quota_exceeded ? `<span style="color:#f87171;">0 Б ост.</span>` : `<span style="color:#4ade80;">ост. ${formatBytes(c.quota_remaining)}</span>`)
+      : `<span style="color:#4ade80;">∞</span>`;
+    const main = `<tr style="cursor:pointer;" onclick="if(!event.target.closest('button'))toggleCdnRow('${kAttr}')">
+      <td>${renderClientStatusBadge(c)}</td>
+      <td><span style="display:inline-flex;gap:6px;align-items:center;">${renderIpCode(c)}${routeChip}</span></td>
+      <td><span style="color:#fff;">${escapeHtml(name)}</span> <span style="color:var(--text-faint);font-size:11px;">#${escapeHtml(c.device_id || "")}</span></td>
+      <td><strong style="color:#fff;">${escapeHtml(c.profile)}</strong></td>
+      <td style="font-family:ui-monospace,monospace;font-size:12px;">Сег: ${formatBytes(c.day_bytes)} · ${qShort}</td>
+      <td style="text-align:right;">${renderClientActionsCell(c)} <span style="color:var(--text-faint);margin-left:4px;">${open ? "▲" : "▼"}</span></td>
+    </tr>`;
+    if (!open) return main;
+    return main + `<tr><td colspan="6" style="background:var(--bg-input);">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;">
+        <div>${renderClientIpGeoCell(c)}</div>
+        <div>${renderClientDeviceUaCell(c)}</div>
+        <div>${renderQuotaProgressCell(c)}</div>
+      </div></td></tr>`;
+  }).join("");
+}
+
+function renderPager(total, page, size){
+  const pages = Math.max(1, Math.ceil(total / size));
+  if (pages <= 1) return "";
+  let html = `<div style="display:flex;gap:4px;justify-content:center;align-items:center;flex-wrap:wrap;margin-top:12px;">`;
+  html += `<button class="btn btn-secondary btn-sm" ${page<=1?"disabled":""} onclick="setCdnPage(${page-1})">‹</button>`;
+  for (let i = 1; i <= pages; i++) {
+    if (pages > 9 && i > 2 && i < pages - 1 && Math.abs(i - page) > 1) {
+      if (i === 3 || i === pages - 2) html += `<span style="color:var(--text-faint);">…</span>`;
+      continue;
+    }
+    html += `<button class="btn btn-sm ${i===page?'btn-primary':'btn-secondary'}" onclick="setCdnPage(${i})">${i}</button>`;
+  }
+  html += `<button class="btn btn-secondary btn-sm" ${page>=pages?"disabled":""} onclick="setCdnPage(${page+1})">›</button>`;
+  html += `<span style="font-size:12px;color:var(--text-dim);margin-left:8px;">${total} устр.</span></div>`;
+  return html;
+}
+
 function renderClientIpGeoCell(c){
   const routeBadge = c.via_cdn
     ? `<span class="badge badge-info" title="CDN Edge: ${escapeHtml(c.edge_ip || 'CDN')}">${escapeHtml(c.transport || 'CDN')}</span>`
@@ -1421,7 +1579,7 @@ function renderClientIpGeoCell(c){
     : `<div style="font-size:11px;color:var(--text-faint);margin-top:3px;">ID узла: #${escapeHtml(c.device_id || '—')}${c.edge_ip ? ' · Edge ' + escapeHtml(c.edge_ip) : ''}</div>`;
   return `<div>
     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-      <code style="background:var(--bg-input);padding:2px 6px;border-radius:5px;color:#fff;font-weight:600;">${escapeHtml(c.ip)}</code>
+      ${renderIpCode(c)}
       <button class="btn btn-secondary btn-sm" style="padding:2px 6px;" title="Копировать IP" onclick="copyText('${escapeHtml(c.ip)}')"><svg class="icon" style="width:11px;height:11px"><use href="#i-copy"/></svg></button>
       ${routeBadge}
     </div>
@@ -1513,7 +1671,7 @@ function renderCdnTables(silent=false){
   const mainBadge = document.getElementById("mainCdnOnlineBadge");
   const mainNotice = document.getElementById("mainCdnNotice");
   const mainTbody = document.getElementById("mainCdnTableBody");
-  if (mainBadge) mainBadge.textContent = `${d.online_devices || 0} устр. (${d.online_ips || 0} IP)`;
+  if (mainBadge) mainBadge.textContent = `${d.online_devices || 0} устр. (${d.online_ips || 0} IP) · CDN ${d.online_cdn || 0} · напрямую ${d.online_direct || 0}`;
 
   const rstBadge = document.getElementById("cdnResetCountdownBadge");
   if (rstBadge && d.next_daily_reset_sec) {
@@ -1539,12 +1697,14 @@ function renderCdnTables(silent=false){
   }
 
   const allClients = d.clients || [];
+  state.cdnIndex = {};
+  allClients.forEach(c => { state.cdnIndex[ipRevealKey(c)] = c; });
   if (mainTbody) {
     const preview = allClients.slice(0, 12);
     if (!preview.length) {
       mainTbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-faint);">Пока нет подключённых устройств через CDN-мост</td></tr>`;
     } else {
-      mainTbody.innerHTML = preview.map(c => `<tr>
+      mainTbody.innerHTML = preview.map((c, i) => `<tr class="${silent ? "" : "cdn-row-anim"}" style="${silent ? "" : "animation-delay:" + (Math.min(i, 12) * 18) + "ms"}">
         <td>${renderClientStatusBadge(c)}</td>
         <td>${renderClientIpGeoCell(c)}</td>
         <td>${renderClientDeviceUaCell(c)}</td>
@@ -1567,10 +1727,12 @@ function renderCdnTables(silent=false){
     pills.innerHTML = [
       `<span class="badge badge-success"><span class="dot"></span>Онлайн: ${d.online_devices || 0} устр. · ${d.online_ips || 0} IP</span>`,
       `<span class="badge badge-info">Через CDN: ${d.online_cdn || 0}</span>`,
+      `<span class="badge badge-neutral">Напрямую: ${d.online_direct || 0}</span>`,
       `<span class="badge badge-warning">${escapeHtml(defSummaryTxt)}</span>`,
       `<span class="badge badge-info">Сегодня: ${formatBytes(d.today_bytes || 0)}</span>`,
       `<span class="badge badge-neutral">Всего скачано: ↓ ${formatBytes(d.total_bytes_down || 0)} · ↑ ${formatBytes(d.total_bytes_up || 0)}</span>`,
-      `<span class="badge badge-neutral">Устройств в базе: ${d.total_devices_seen || 0}</span>`
+      `<span class="badge badge-neutral">В базе: ${d.total_devices_seen || 0} · CDN ${d.total_cdn_seen || 0} · напрямую ${d.total_direct_seen || 0}</span>`,
+      `<span class="badge badge-secondary" style="cursor:pointer;" onclick="revealAllIps(false)" title="Скрыть все IP до нажатия">Скрыть все IP</span>`
     ].join("");
   }
 
@@ -1583,7 +1745,8 @@ function renderCdnTables(silent=false){
       d.nginx_enabled
         ? `<span class="badge badge-success"><span class="dot"></span>Nginx → CDN-мост (GET-обход + квоты активны)</span>`
         : `<span class="badge badge-warning"><span class="dot"></span>Nginx → Напрямую (мост обойдён)</span>`,
-      `<span class="badge badge-neutral">Хитов маскировки: ${d.camouflage_hits || 0}</span>`
+      `<span class="badge badge-neutral">Хитов маскировки: ${d.camouflage_hits || 0}</span>`,
+      ...(Number(s.max_chunk || 0) > 3800 ? [`<span class="badge badge-danger"><span class="dot"></span>Чанк ${s.max_chunk} > 3800 — для Yandex CDN это часто ломает GET (414)</span>`] : [])
     ].join("");
   }
   const btnOn = document.getElementById("btnCdnNginxOn");
@@ -1614,9 +1777,10 @@ function renderCdnTables(silent=false){
     const el = document.getElementById(id);
     if (el && activeEl !== el) el.value = val;
   };
-  setIfIdle("cdnMaxChunk", s.max_chunk || 6500);
+  setIfIdle("cdnMaxChunk", s.max_chunk || 3800);
   setIfIdle("cdnRealIpHeader", s.real_ip_header || "auto");
   setIfIdle("cdnSessionTtl", s.session_ttl_sec || 45);
+  setIfIdle("cdnDomains", (s.cdn_domains || []).join(", "));
   setIfIdle("cdnBannedIps", (s.banned_ips || []).join(", "));
 
   const fullTbody = document.getElementById("cdnFullTableBody");
@@ -1628,6 +1792,7 @@ function renderCdnTables(silent=false){
       if (mode === "exceeded" && !c.quota_exceeded) return false;
       if (mode === "heavy" && Number(c.total_bytes || 0) < 100 * 1048576) return false;
       if (mode === "cdn" && !c.via_cdn) return false;
+      if (mode === "direct" && c.via_cdn) return false;
       if (mode === "banned" && !c.banned) return false;
       if (q) {
         const hay = `${c.ip} ${c.edge_ip} ${c.geo} ${c.device_id} ${c.label} ${c.device} ${c.ua} ${c.profile} ${c.transport}`.toLowerCase();
@@ -1636,10 +1801,16 @@ function renderCdnTables(silent=false){
       return true;
     });
 
+    const pageSize = state.cdnPageSize || 50;
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    const page = Math.min(Math.max(1, state.cdnPage || 1), totalPages);
+    state.cdnPage = page;
+    const pageRows = filtered.slice((page - 1) * pageSize, page * pageSize);
+
     if (!filtered.length) {
       fullTbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-faint);">Нет устройств по выбранному фильтру</td></tr>`;
     } else {
-      fullTbody.innerHTML = filtered.map(c => `<tr>
+      fullTbody.innerHTML = pageRows.map((c, i) => `<tr class="${silent ? "" : "cdn-row-anim"}" style="${silent ? "" : "animation-delay:" + (Math.min(i, 12) * 18) + "ms"}">
         <td>${renderClientStatusBadge(c)}</td>
         <td>${renderClientIpGeoCell(c)}</td>
         <td>${renderClientDeviceUaCell(c)}</td>
@@ -1648,6 +1819,8 @@ function renderCdnTables(silent=false){
         <td style="text-align:right;">${renderClientActionsCell(c)}</td>
       </tr>`).join("");
     }
+    const pager = document.getElementById("cdnFullPager");
+    if (pager) pager.innerHTML = filtered.length ? renderPager(filtered.length, page, pageSize) : "";
   }
 }
 
@@ -1663,7 +1836,7 @@ async function applyQuickGlobalQuota(val, unit, period){
 }
 
 async function saveCdnSettings(){
-  const max_chunk = parseInt(document.getElementById("cdnMaxChunk").value || "6500", 10);
+  const max_chunk = parseInt(document.getElementById("cdnMaxChunk").value || "3800", 10);
   const real_ip_header = document.getElementById("cdnRealIpHeader").value || "auto";
   const session_ttl_sec = parseInt(document.getElementById("cdnSessionTtl").value || "45", 10);
   const default_quota_period = document.getElementById("cdnDefaultQuotaPeriod").value || "unlimited";
@@ -1672,11 +1845,14 @@ async function saveCdnSettings(){
     : valUnitToBytes(document.getElementById("cdnDefaultQuotaVal").value, document.getElementById("cdnDefaultQuotaUnit").value);
   const rawBanned = document.getElementById("cdnBannedIps").value || "";
   const banned_ips = rawBanned.split(",").map(s => s.trim()).filter(Boolean);
+  const rawCdnDomains = document.getElementById("cdnDomains").value || "";
+  const cdn_domains = rawCdnDomains.split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+  if (max_chunk > 3800 && !confirm("Для Yandex CDN безопасный максимум — 3800 байт. Больше 3800 часто ломает CDN (414 URI Too Long). Продолжить?")) return;
   try{
     await api("api/cdn/settings", {
       method:"POST",
       headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({ max_chunk, real_ip_header, session_ttl_sec, default_quota_period, default_quota_bytes, banned_ips })
+      body: JSON.stringify({ max_chunk, real_ip_header, session_ttl_sec, default_quota_period, default_quota_bytes, banned_ips, cdn_domains })
     });
     showToast(default_quota_period === "unlimited" ? "Установлен Безлимит по умолчанию" : `Лимит по умолчанию сохранён: ${formatBytes(default_quota_bytes)} / ${formatPeriodLabel(default_quota_period)}`);
     loadCdn();

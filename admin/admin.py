@@ -1123,6 +1123,9 @@ def get_cdn_full_status():
         "online_devices": 0,
         "online_ips": 0,
         "online_cdn": 0,
+        "online_direct": 0,
+        "total_cdn_seen": 0,
+        "total_direct_seen": 0,
         "total_devices_seen": 0,
         "total_bytes_down": 0,
         "total_bytes_up": 0,
@@ -1135,11 +1138,12 @@ def get_cdn_full_status():
         "profile_traffic": {},
         "profile_quotas": load_json_dict(PROFILE_QUOTAS_FILE),
         "settings": {
-            "max_chunk": 6500,
+            "max_chunk": 3800,
             "real_ip_header": "auto",
             "session_ttl_sec": 45,
             "default_quota_bytes": 0,
             "default_quota_period": "daily",
+            "cdn_domains": [],
             "banned_ips": [],
             "banned_keys": []
         },
@@ -1556,6 +1560,10 @@ class Handler(BaseHTTPRequestHandler):
             total_live = int(metrics_data.get("values", {}).get("tproxy_sessions_live", 0))
             cdn_ok, cdn_stats = query_cdn_bridge("/stats")
             prof_traffic = cdn_stats.get("profile_traffic", {}) if cdn_ok else {}
+            cdn_domains = []
+            if cdn_ok and isinstance(cdn_stats, dict):
+                cdn_domains = cdn_stats.get("settings", {}).get("cdn_domains", []) or []
+            cdn_host = str(cdn_domains[0]).strip() if cdn_domains else ""
 
             enriched = []
             for p in profiles:
@@ -1567,6 +1575,10 @@ class Handler(BaseHTTPRequestHandler):
                 eff_bp = custom_path or bp
                 srv = f"{host}/{eff_bp}" if eff_bp else host
                 srv_enc = quote(srv, safe="")
+                srv_cdn_enc = ""
+                if cdn_host:
+                    srv_cdn = f"{cdn_host}/{eff_bp}" if eff_bp else cdn_host
+                    srv_cdn_enc = quote(srv_cdn, safe="")
                 backend_val = p.get("backend", "127.0.0.1:9067")
 
                 active_count = prof_sessions.get(name, 0)
@@ -1579,6 +1591,7 @@ class Handler(BaseHTTPRequestHandler):
                 d_down = int(pt.get("day_down", 0))
                 d_up = int(pt.get("day_up", 0))
                 cdn_devs = int(pt.get("online_devices", 0))
+                cdn_direct_devs = int(pt.get("online_direct", 0))
                 cdn_tot_devs = int(pt.get("total_devices", 0))
                 cdn_ips = pt.get("ips", [])
 
@@ -1603,6 +1616,7 @@ class Handler(BaseHTTPRequestHandler):
                     "quota_override_global": bool(pq.get("override_global", False)),
                     "active_sessions": active_count,
                     "cdn_online_devices": cdn_devs,
+                    "cdn_online_direct": cdn_direct_devs,
                     "cdn_total_devices": cdn_tot_devs,
                     "cdn_ips": cdn_ips,
                     "bytes_down": b_down,
@@ -1612,7 +1626,9 @@ class Handler(BaseHTTPRequestHandler):
                     "day_up": d_up,
                     "day_bytes": d_down + d_up,
                     "link_https": f"https://t.me/webproxy?server={srv_enc}&secret={sec}",
-                    "link_tg": f"tg://webproxy?server={srv_enc}&secret={sec}"
+                    "link_tg": f"tg://webproxy?server={srv_enc}&secret={sec}",
+                    "link_https_cdn": f"https://t.me/webproxy?server={srv_cdn_enc}&secret={sec}" if srv_cdn_enc else "",
+                    "link_tg_cdn": f"tg://webproxy?server={srv_cdn_enc}&secret={sec}" if srv_cdn_enc else ""
                 })
             self.send_json(200, {
                 "profiles": enriched,
