@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Loopback admin API with dynamic admin path, persistent profiles, dd-secrets, and site presets."""
+import atexit
 import base64
+import collections
 import hashlib
 import hmac
 import io
@@ -13,13 +15,14 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import zipfile
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 USERNAME = os.environ.get("ADMIN_USER", "admin")
 PASSWORD_HASH = os.environ.get("ADMIN_PASSWORD_HASH", "")
@@ -39,6 +42,8 @@ XRAY_CONFIG_FILE = "/etc/xray-tproxy/config.json"
 XRAY_OUTBOUNDS_FILE = "/etc/tproxy-server/xray_outbounds.json"
 XRAY_ROUTING_FILE = "/etc/tproxy-server/xray_routing.json"
 PROFILE_PATHS_FILE = "/etc/tproxy-server/profile_paths.json"
+PROFILE_QUOTAS_FILE = "/etc/tproxy-server/profile_quotas.json"
+REMOTE_AD_MTPROXY_FILE = "/etc/tproxy-server/remote_ad_mtproxy.json"
 XRAY_SOCKS_PORT = 11808
 XRAY_HTTP_PORT = 11809
 XRAY_TPROXY_PORT = 12346
@@ -46,6 +51,37 @@ XRAY_MULTI_SOCKS_BASE = 11810
 DIRECT_BACKEND = "127.0.0.1:9067"
 XRAY_BACKEND = "127.0.0.1:9068"
 XRAY_MTPROXY_BASE_PORT = 9068
+REMOTE_AD_TUNNEL_PORT = 9079
+REMOTE_AD_BACKEND = f"127.0.0.1:{REMOTE_AD_TUNNEL_PORT}"
+CDN_BRIDGE_PORT = int(os.environ.get("BRIDGE_LISTEN_PORT", "8089"))
+CDN_BRIDGE_ADMIN_PORT = int(os.environ.get("BRIDGE_ADMIN_PORT", "8090"))
+CDN_BRIDGE_ADMIN_URL = os.environ.get("BRIDGE_ADMIN_URL", f"http://127.0.0.1:{CDN_BRIDGE_ADMIN_PORT}")
+CDN_BRIDGE_DIR = "/opt/tproxy-cdn-bridge"
+CDN_BRIDGE_DATA_DIR = "/var/lib/tproxy-cdn-bridge"
+TELEMETRY_FILE = (
+    "/var/lib/tproxy-cdn-bridge/telemetry_history.json"
+    if os.name != "nt"
+    else os.path.join(os.path.dirname(__file__), "telemetry_history.json")
+)
+
+TELEM_LOCK = threading.Lock()
+TELEM_FAST = collections.deque(maxlen=720)   # 5s step -> 1 hour
+TELEM_LONG = collections.deque(maxlen=1440)  # 60s step -> 24 hours
+_TELEM_STATE = {
+    "cpu_total": 0,
+    "cpu_idle": 0,
+    "last_ts": 0.0,
+    "cdn_rx": None,
+    "cdn_tx": None,
+    "tp_rx": None,
+    "tp_tx": None,
+    "nic_rx": None,
+    "nic_tx": None,
+    "last_long_bucket": 0,
+    "last_save_ts": 0.0,
+    "ram_total_bytes": 0,
+    "ram_used_bytes": 0
+}
 
 SEARCH_PRESET_DIRS = [
     "/opt/tproxy-sites",
@@ -205,11 +241,13 @@ def read_logs(lines=200, errors_only=False, source="all"):
             if os.path.exists(nginx_err):
                 with open(nginx_err, encoding="utf-8", errors="replace") as stream:
                     result = [line.rstrip() for line in stream.readlines()[-lines:]]
-        elif src in ("tproxy", "mtproxy", "admin"):
+        elif src in ("tproxy", "mtproxy", "admin", "cdn", "xray"):
             unit_map = {
                 "tproxy": "tproxy-server.service",
                 "mtproxy": "mtproxy.service",
                 "admin": "tproxy-admin.service",
+                "cdn": "tproxy-cdn-bridge.service",
+                "xray": "tproxy-xray.service",
             }
             out, _ = run("journalctl", "-u", unit_map[src], "-n", str(lines), "--no-pager")
             result = out.splitlines() if out else []
@@ -318,28 +356,297 @@ def get_promo_tag():
     return ""
 
 
+def detect_local_and_public_ipv4():
+    local_ip = ""
+    public_ip = ""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(1.5)
+        s.connect(("8.8.8.8", 80))
+        local_ip = s.getsockname()[0]
+        s.close()
+    except Exception:
+        pass
+    for url in ("https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com"):
+        out, code = run("curl", "-4", "-fsSL", "--max-time", "3", url, timeout_sec=4)
+        cand = (out or "").strip()
+        if code == 0 and re.match(r"^\d{1,3}(\.\d{1,3}){3}$", cand):
+            public_ip = cand
+            break
+    return local_ip, public_ip
+
+
+def ensure_mtproxy_launcher():
+    """Upgrades /usr/local/sbin/mtproxy-launcher with auto --nat-info support (vital for Yandex Cloud / NAT VMs)."""
+    if os.name == "nt":
+        return
+    launcher_path = "/usr/local/sbin/mtproxy-launcher"
+    if not os.path.isdir("/usr/local/sbin"):
+        return
+    script = """#!/usr/bin/env python3
+import json, os, re, socket, urllib.request
+
+env_file = "/etc/mtproxy/mtproxy.env"
+env_vars = {}
+if os.path.exists(env_file):
+    try:
+        with open(env_file, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env_vars[k.strip()] = v.strip().strip("\\"'")
+    except Exception:
+        pass
+
+workers = env_vars.get("MTPROXY_WORKERS", "1")
+max_conn = env_vars.get("MTPROXY_MAX_CONNECTIONS", "4096")
+mt_port = env_vars.get("MTPROXY_PORT", "9067")
+stats_port = env_vars.get("MTPROXY_STATS_PORT", "8888")
+tag = env_vars.get("MTPROXY_TAG", "").strip().lower()
+nat_override = env_vars.get("MTPROXY_NAT_INFO", "").strip()
+
+cmd = [
+    "/opt/MTProxy/objs/bin/mtproto-proxy",
+    "-u", "mtproxy",
+    "-p", str(stats_port),
+    "-H", str(mt_port),
+    "-C", str(max_conn),
+    "-M", str(workers),
+]
+
+if not nat_override:
+    local_ip = ""
+    pub_ip = env_vars.get("MTPROXY_PUBLIC_IP", "").strip()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(1.5)
+        s.connect(("8.8.8.8", 80))
+        local_ip = s.getsockname()[0]
+        s.close()
+    except Exception:
+        pass
+    if local_ip and not pub_ip:
+        for u in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+            try:
+                with urllib.request.urlopen(u, timeout=2.5) as r:
+                    cand = r.read(64).decode("ascii", "ignore").strip()
+                if re.match(r"^\\d{1,3}(\\.\\d{1,3}){3}$", cand):
+                    pub_ip = cand
+                    break
+            except Exception:
+                pass
+    if local_ip and pub_ip and local_ip != pub_ip and not local_ip.startswith("127."):
+        nat_override = f"{local_ip}:{pub_ip}"
+
+if nat_override and ":" in nat_override:
+    cmd.extend(["--nat-info", nat_override])
+
+secrets_found = set()
+profiles_file = "/etc/tproxy-server/profiles.json"
+if os.path.exists(profiles_file):
+    try:
+        with open(profiles_file, "r", encoding="utf-8") as f:
+            for p in json.load(f).get("profiles", []):
+                sec = str(p.get("secret", "")).strip().lower()
+                if sec.startswith("dd") and len(sec) == 34:
+                    sec = sec[2:]
+                if len(sec) == 32 and re.match(r"^[0-9a-f]{32}$", sec):
+                    secrets_found.add(sec)
+    except Exception:
+        pass
+
+for s in secrets_found:
+    cmd.extend(["-S", s])
+
+if tag and len(tag) == 32 and re.match(r"^[0-9a-f]{32}$", tag):
+    cmd.extend(["-P", tag])
+
+cmd.extend(["--aes-pwd", "/etc/mtproxy/proxy-secret", "/etc/mtproxy/proxy-multi.conf"])
+os.execv(cmd[0], cmd)
+"""
+    try:
+        with open(launcher_path, "w", encoding="utf-8") as f:
+            f.write(script)
+        os.chmod(launcher_path, 0o755)
+    except Exception:
+        pass
+
+
 def set_promo_tag(tag):
     tag = tag.strip().lower()
     if tag and not re.match(r"^[0-9a-f]{32}$", tag):
         raise ValueError("Тег прокси должен быть ровно 32 hex-символа от @MTProxybot")
-    
-    workers = "1"
-    max_conn = "4096"
+
+    env_map = {
+        "MTPROXY_WORKERS": "1",
+        "MTPROXY_MAX_CONNECTIONS": "4096",
+        "MTPROXY_PORT": "9067",
+        "MTPROXY_STATS_PORT": "8888",
+    }
     if os.path.exists(MTPROXY_ENV):
         with open(MTPROXY_ENV, "r", encoding="utf-8") as f:
             for line in f:
-                if line.startswith("MTPROXY_WORKERS="):
-                    workers = line.strip().split("=", 1)[1]
-                elif line.startswith("MTPROXY_MAX_CONNECTIONS="):
-                    max_conn = line.strip().split("=", 1)[1]
+                s = line.strip()
+                if s and not s.startswith("#") and "=" in s:
+                    k, v = s.split("=", 1)
+                    env_map[k.strip()] = v.strip().strip("\"'")
 
+    local_ip, pub_ip = detect_local_and_public_ipv4()
+    if pub_ip:
+        env_map["MTPROXY_PUBLIC_IP"] = pub_ip
+    if local_ip and pub_ip and local_ip != pub_ip and not local_ip.startswith("127."):
+        env_map["MTPROXY_NAT_INFO"] = f"{local_ip}:{pub_ip}"
+    env_map["MTPROXY_TAG"] = tag
+
+    os.makedirs(os.path.dirname(MTPROXY_ENV), exist_ok=True)
     with open(MTPROXY_ENV, "w", encoding="utf-8") as f:
-        f.write(f"MTPROXY_WORKERS={workers}\n")
-        f.write(f"MTPROXY_MAX_CONNECTIONS={max_conn}\n")
-        f.write(f"MTPROXY_TAG={tag}\n")
-    
+        for k, v in env_map.items():
+            f.write(f"{k}={v}\n")
+
+    ensure_mtproxy_launcher()
+    # Refresh proxy-secret & proxy-multi.conf so middle proxies are fresh
+    run("systemctl", "start", "refresh-mtproxy-config.service", timeout_sec=12)
     run("systemctl", "restart", "mtproxy.service")
+    _, mx_code = run("systemctl", "is-active", "mtproxy-xray.service")
+    if mx_code == 0:
+        ensure_xray_services()
+        run("systemctl", "restart", "mtproxy-xray.service")
     return tag
+
+
+def load_remote_ad_tunnel():
+    d = load_json_dict(REMOTE_AD_MTPROXY_FILE)
+    return {
+        "enabled": bool(d.get("enabled", False)),
+        "remote_addr": str(d.get("remote_addr", "")).strip(),
+        "local_port": REMOTE_AD_TUNNEL_PORT
+    }
+
+
+def build_remote_mtproxy_install_cmd(tag="", profiles=None):
+    profs = profiles if profiles is not None else load_profiles_data()
+    raw_secs = []
+    for p in profs:
+        sec = str(p.get("secret", "")).strip().lower()
+        if sec.startswith("dd") and len(sec) == 34:
+            sec = sec[2:]
+        if len(sec) == 32 and sec not in raw_secs:
+            raw_secs.append(sec)
+    sec_env = ",".join(raw_secs) if raw_secs else "YOUR_32_HEX_SECRET"
+    tag_val = tag or get_promo_tag() or "YOUR_32_HEX_TAG_FROM_MTPROXYBOT"
+    return (
+        f"docker rm -f mtproxy-ad 2>/dev/null; "
+        f"docker run -d --name mtproxy-ad --restart always -p 9067:443 "
+        f"-e SECRET={sec_env} -e TAG={tag_val} telegrammessenger/proxy:latest"
+    )
+
+
+def diagnose_promo_setup():
+    tag = get_promo_tag()
+    local_ip, pub_ip = detect_local_and_public_ipv4()
+    is_nat = bool(local_ip and pub_ip and local_ip != pub_ip and not local_ip.startswith("127."))
+    ensure_mtproxy_launcher()
+
+    # Test direct TCP reachability to Telegram Middle-Proxy (from /etc/mtproxy/proxy-multi.conf or standard DC2 middle proxy)
+    test_targets = [("149.154.175.50", 8888), ("149.154.167.51", 8888), ("91.108.56.100", 8888)]
+    multi_conf = "/etc/mtproxy/proxy-multi.conf"
+    if os.path.exists(multi_conf):
+        try:
+            with open(multi_conf, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    m = re.search(r"proxy_for\s+\d+\s+(\d+\.\d+\.\d+\.\d+):(\d+)", line)
+                    if m:
+                        test_targets.insert(0, (m.group(1), int(m.group(2))))
+                        break
+        except Exception:
+            pass
+
+    direct_middle_ok = False
+    tested_endpoint = ""
+    for host, port in test_targets[:3]:
+        try:
+            sk = socket.create_connection((host, port), timeout=2.5)
+            sk.close()
+            direct_middle_ok = True
+            tested_endpoint = f"{host}:{port}"
+            break
+        except Exception:
+            tested_endpoint = f"{host}:{port}"
+
+    _, mt_code = run("systemctl", "is-active", "mtproxy.service")
+    profs = load_profiles_data()
+    xray_routed = [p.get("name", "") for p in profs if str(p.get("backend", DIRECT_BACKEND)) not in (DIRECT_BACKEND, REMOTE_AD_BACKEND)]
+    remote_ad_routed = [p.get("name", "") for p in profs if str(p.get("backend", "")) == REMOTE_AD_BACKEND]
+    direct_routed = [p.get("name", "") for p in profs if str(p.get("backend", DIRECT_BACKEND)) == DIRECT_BACKEND]
+
+    checks = []
+    checks.append({
+        "ok": bool(tag and len(tag) == 32),
+        "title": "Прокси-тег @MTProxybot",
+        "detail": f"Задан ({tag[:8]}…{tag[-6:]})" if tag else "Тег не задан! Вставьте 32-hex тег из @MTProxybot и нажмите «Сохранить тег»."
+    })
+    checks.append({
+        "ok": True,
+        "title": "CDN-адаптер (Yandex CDN / GET-мост)",
+        "detail": "CDN НЕ блокирует рекламу — спонсорский канал передаётся на уровне MTProto между MTProxy и серверами Telegram."
+    })
+    checks.append({
+        "ok": True,
+        "title": "NAT-привязка сервера (--nat-info)",
+        "detail": (
+            f"Обнаружен облачный NAT ({local_ip} → {pub_ip}). Автоматически применён --nat-info для работы Middle-Proxy!"
+            if is_nat else f"Прямой IP сервера: {pub_ip or local_ip or 'определён'} (NAT не мешает)."
+        )
+    })
+    checks.append({
+        "ok": direct_middle_ok,
+        "title": "Прямой доступ этого сервера к Telegram Middle-Proxy",
+        "detail": (
+            f"Доступен напрямую ({tested_endpoint})! Официальный MTProxy (порт 9067) на этом сервере может показывать рекламу БЕЗ Xray."
+            if direct_middle_ok else
+            f"Прямой доступ к Telegram Middle-Proxy ({tested_endpoint}) с этого VPS заблокирован провайдером — используйте «Туннель рекламы через зарубежный VPS»."
+        )
+    })
+    if xray_routed:
+        checks.append({
+            "ok": False,
+            "title": "Локальное перенаправление Xray (порт 9068) отключает спонсорский канал!",
+            "detail": (
+                f"Профили [{', '.join(xray_routed)}] сейчас направлены в локальный mtproxy-xray (9068 через SOCKS5). "
+                "Протокол Telegram Middle-Proxy требует знания точного внешнего TCP-порта при рукопожатии, поэтому через локальный SOCKS5 реклама технически отключается."
+            )
+        })
+    else:
+        checks.append({
+            "ok": mt_code == 0 or bool(remote_ad_routed),
+            "title": "Маршрут профилей для показа рекламы",
+            "detail": (
+                f"Профили работают через режим с поддержкой рекламы (Прямой 9067: {len(direct_routed)}, Удалённый MTProxy 9079: {len(remote_ad_routed)})."
+            )
+        })
+
+    if xray_routed and direct_middle_ok:
+        recommendation = "direct_available"
+    elif not direct_middle_ok:
+        recommendation = "use_remote_tunnel"
+    else:
+        recommendation = "ready"
+
+    return {
+        "ok": True,
+        "tag": tag,
+        "local_ip": local_ip,
+        "public_ip": pub_ip,
+        "is_nat": is_nat,
+        "direct_middle_ok": direct_middle_ok,
+        "mtproxy_active": mt_code == 0,
+        "xray_routed_profiles": xray_routed,
+        "remote_ad_profiles": remote_ad_routed,
+        "direct_profiles": direct_routed,
+        "recommendation": recommendation,
+        "checks": checks
+    }
 
 
 def apply_site_preset(key):
@@ -640,6 +947,209 @@ def save_json_dict(path, data):
     return data
 
 
+def get_tproxy_listen_port():
+    try:
+        if os.path.exists(TPROXY_CONFIG):
+            with open(TPROXY_CONFIG, encoding="utf-8") as f:
+                listen = str(json.load(f).get("listen", "127.0.0.1:8082"))
+            if ":" in listen:
+                return int(listen.rsplit(":", 1)[1])
+    except Exception:
+        pass
+    return 8082
+
+
+def _iter_tproxy_nginx_confs():
+    seen = set()
+    for d in ("/etc/nginx/sites-enabled", "/etc/nginx/conf.d", "/etc/nginx/sites-available"):
+        if not os.path.isdir(d):
+            continue
+        for fn in os.listdir(d):
+            if "tproxy-" not in fn or not fn.endswith(".conf"):
+                continue
+            real_fp = os.path.realpath(os.path.join(d, fn))
+            if os.path.isfile(real_fp) and real_fp not in seen:
+                seen.add(real_fp)
+                yield real_fp
+
+
+def is_nginx_cdn_enabled():
+    for fp in _iter_tproxy_nginx_confs():
+        try:
+            txt = open(fp, "r", encoding="utf-8", errors="ignore").read()
+            if f"127.0.0.1:{CDN_BRIDGE_PORT}" in txt:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def switch_nginx_cdn_bridge(enable=True):
+    tp_port = get_tproxy_listen_port()
+    target_port = CDN_BRIDGE_PORT if enable else tp_port
+    changed = 0
+    for fp in _iter_tproxy_nginx_confs():
+        try:
+            txt = open(fp, "r", encoding="utf-8").read()
+            if enable:
+                new_txt = re.sub(
+                    rf"proxy_pass\s+http://127\.0\.0\.1:({tp_port}|8080|8082|8083)\b",
+                    f"proxy_pass http://127.0.0.1:{CDN_BRIDGE_PORT}",
+                    txt
+                )
+            else:
+                new_txt = re.sub(
+                    rf"proxy_pass\s+http://127\.0\.0\.1:{CDN_BRIDGE_PORT}\b",
+                    f"proxy_pass http://127.0.0.1:{tp_port}",
+                    txt
+                )
+            if new_txt != txt:
+                with open(fp, "w", encoding="utf-8") as f:
+                    f.write(new_txt)
+                changed += 1
+        except Exception:
+            pass
+
+    snippet_path = "/etc/nginx/tproxy-custom-paths.conf"
+    if os.path.isfile(snippet_path):
+        try:
+            stxt = open(snippet_path, "r", encoding="utf-8").read()
+            snew = re.sub(
+                r"proxy_pass\s+http://127\.0\.0\.1:(8080|8082|8083|8089|\d+)\b",
+                f"proxy_pass http://127.0.0.1:{target_port}",
+                stxt
+            )
+            if snew != stxt:
+                open(snippet_path, "w", encoding="utf-8").write(snew)
+        except Exception:
+            pass
+
+    _, code = run("nginx", "-t")
+    if code == 0:
+        run("systemctl", "reload", "nginx")
+    return changed
+
+
+def install_or_update_cdn_bridge(enable_nginx=True):
+    os.makedirs(CDN_BRIDGE_DIR, exist_ok=True)
+    os.makedirs(CDN_BRIDGE_DATA_DIR, exist_ok=True)
+    dst = os.path.join(CDN_BRIDGE_DIR, "cdn_bridge.py")
+    local_candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "cdn_bridge.py"),
+        "/opt/tproxy-admin/cdn_bridge.py",
+        dst
+    ]
+    copied = False
+    for cand in local_candidates:
+        if os.path.isfile(cand) and os.path.abspath(cand) != os.path.abspath(dst):
+            shutil.copyfile(cand, dst)
+            copied = True
+            break
+    if not copied and not os.path.isfile(dst):
+        _, dl_code = run(
+            "curl", "-fsSL", "--max-time", "20",
+            "https://raw.githubusercontent.com/VSd223/tproxy-cdn-bridge/main/cdn_bridge.py",
+            "-o", dst, timeout_sec=25
+        )
+        if dl_code != 0:
+            raise ValueError("Не удалось найти или скачать cdn_bridge.py")
+    os.chmod(dst, 0o755)
+
+    tp_port = get_tproxy_listen_port()
+    svc = f"""[Unit]
+Description=TProxy CDN GET-Only Bridge Adapter & Traffic Monitor
+After=network-online.target tproxy-server.service
+Wants=tproxy-server.service
+
+[Service]
+Type=simple
+Environment=BRIDGE_LISTEN_HOST=127.0.0.1
+Environment=BRIDGE_LISTEN_PORT={CDN_BRIDGE_PORT}
+Environment=BRIDGE_ADMIN_HOST=127.0.0.1
+Environment=BRIDGE_ADMIN_PORT={CDN_BRIDGE_ADMIN_PORT}
+Environment=BRIDGE_DATA_DIR={CDN_BRIDGE_DATA_DIR}
+Environment=TPROXY_UPSTREAM_HOST=127.0.0.1
+Environment=TPROXY_UPSTREAM_PORT={tp_port}
+ExecStart=/usr/bin/python3 {dst}
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+"""
+    with open("/etc/systemd/system/tproxy-cdn-bridge.service", "w", encoding="utf-8") as f:
+        f.write(svc)
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "tproxy-cdn-bridge.service")
+    run("systemctl", "restart", "tproxy-cdn-bridge.service")
+    if enable_nginx:
+        switch_nginx_cdn_bridge(True)
+
+
+def query_cdn_bridge(endpoint="/stats", method="GET", payload=None):
+    url = f"{CDN_BRIDGE_ADMIN_URL.rstrip('/')}/{endpoint.lstrip('/')}"
+    body = None
+    headers = {}
+    if payload is not None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = Request(url, data=body, headers=headers, method=method)
+    try:
+        with urlopen(req, timeout=2.5) as resp:
+            raw = resp.read(2 * 1024 * 1024).decode("utf-8", "replace")
+            return True, json.loads(raw)
+    except Exception as exc:
+        return False, {"ok": False, "error": str(exc)}
+
+
+def get_cdn_full_status():
+    installed = os.path.isfile(os.path.join(CDN_BRIDGE_DIR, "cdn_bridge.py")) or os.path.isfile("/etc/systemd/system/tproxy-cdn-bridge.service")
+    svc_out, svc_code = run("systemctl", "is-active", "tproxy-cdn-bridge.service") if os.name != "nt" else ("inactive", 1)
+    nginx_on = is_nginx_cdn_enabled() if os.name != "nt" else False
+    api_ok, stats = query_cdn_bridge("/stats")
+    if api_ok:
+        installed = True
+        svc_code = 0
+        svc_out = "active"
+    base = {
+        "installed": installed,
+        "service_active": svc_code == 0,
+        "service_state": svc_out or "inactive",
+        "nginx_enabled": nginx_on,
+        "api_available": api_ok,
+        "bridge_port": CDN_BRIDGE_PORT,
+        "admin_port": CDN_BRIDGE_ADMIN_PORT,
+        "online_devices": 0,
+        "online_ips": 0,
+        "online_cdn": 0,
+        "total_devices_seen": 0,
+        "total_bytes_down": 0,
+        "total_bytes_up": 0,
+        "total_bytes": 0,
+        "today_bytes_down": 0,
+        "today_bytes_up": 0,
+        "today_bytes": 0,
+        "next_daily_reset_sec": 0,
+        "camouflage_hits": 0,
+        "profile_traffic": {},
+        "profile_quotas": load_json_dict(PROFILE_QUOTAS_FILE),
+        "settings": {
+            "max_chunk": 6500,
+            "real_ip_header": "auto",
+            "session_ttl_sec": 45,
+            "default_quota_bytes": 0,
+            "default_quota_period": "daily",
+            "banned_ips": [],
+            "banned_keys": []
+        },
+        "clients": []
+    }
+    if api_ok and isinstance(stats, dict):
+        base.update(stats)
+    return base
+
+
 def sync_nginx_profile_paths(paths_map):
     # Add/update Nginx location rewrites for per-profile custom paths if Nginx config exists
     conf_dir = "/etc/nginx/sites-enabled"
@@ -647,23 +1157,22 @@ def sync_nginx_profile_paths(paths_map):
         return
     global_bp = get_base_path()
     target_prefix = f"/{global_bp}" if global_bp else ""
+    active_port = CDN_BRIDGE_PORT if is_nginx_cdn_enabled() else get_tproxy_listen_port()
     snippet_path = "/etc/nginx/tproxy-custom-paths.conf"
     lines = ["# Auto-generated per-profile paths"]
     for prof_name, raw_p in paths_map.items():
         cp = str(raw_p or "").strip().strip("/")
         if not cp or cp == global_bp or any(c in cp for c in (" ", ";", "{", "}", "\\", "$")):
             continue
-        lines.append(f"location ^~ /{cp}/ {{ rewrite ^/{cp}/(.*)$ {target_prefix}/$1 break; proxy_pass http://127.0.0.1:8082; proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection \"upgrade\"; proxy_set_header Host $host; }}")
+        lines.append(f"location ^~ /{cp}/ {{ rewrite ^/{cp}/(.*)$ {target_prefix}/$1 break; proxy_pass http://127.0.0.1:{active_port}; proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection \"upgrade\"; proxy_set_header Host $host; proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; }}")
     try:
         with open(snippet_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
-        for fn in os.listdir(conf_dir):
-            fp = os.path.join(conf_dir, fn)
-            if os.path.isfile(fp) and "tproxy-" in fn:
-                txt = open(fp, "r", encoding="utf-8").read()
-                if "tproxy-custom-paths.conf" not in txt and "server_name" in txt:
-                    txt = txt.replace("location ", "include /etc/nginx/tproxy-custom-paths.conf;\n    location ", 1)
-                    open(fp, "w", encoding="utf-8").write(txt)
+        for fp in _iter_tproxy_nginx_confs():
+            txt = open(fp, "r", encoding="utf-8").read()
+            if "tproxy-custom-paths.conf" not in txt and "server_name" in txt:
+                txt = txt.replace("location ", "include /etc/nginx/tproxy-custom-paths.conf;\n    location ", 1)
+                open(fp, "w", encoding="utf-8").write(txt)
         _, code = run("nginx", "-t")
         if code == 0:
             run("systemctl", "reload", "nginx")
@@ -682,10 +1191,26 @@ def write_xray_config(outbound_obj):
         {"tag": "tproxy-in", "listen": "127.0.0.1", "port": XRAY_TPROXY_PORT, "protocol": "dokodemo-door", "settings": {"network": "tcp,udp", "followRedirect": True}, "sniffing": {"enabled": False}, "streamSettings": {"sockopt": {"tproxy": "redirect"}}}
     ]
 
+    inbound_tags_main = ["socks-in", "http-in", "tproxy-in"]
+    remote_ad = load_remote_ad_tunnel()
+    if remote_ad.get("enabled") and ":" in remote_ad.get("remote_addr", ""):
+        rh, rp = remote_ad["remote_addr"].rsplit(":", 1)
+        try:
+            inbounds.append({
+                "tag": "remote-mtproxy-in",
+                "listen": "127.0.0.1",
+                "port": REMOTE_AD_TUNNEL_PORT,
+                "protocol": "dokodemo-door",
+                "settings": {"address": rh.strip("[] "), "port": int(rp), "network": "tcp"}
+            })
+            inbound_tags_main.append("remote-mtproxy-in")
+        except ValueError:
+            pass
+
     ob = dict(outbound_obj)
     ob["tag"] = "proxy-out"
     outbounds = [ob, {"protocol": "freedom", "tag": "direct"}]
-    rules = [{"type": "field", "inboundTag": ["socks-in", "http-in", "tproxy-in"], "outboundTag": "proxy-out"}]
+    rules = [{"type": "field", "inboundTag": inbound_tags_main, "outboundTag": "proxy-out"}]
 
     for idx, it in enumerate(items):
         it_id = it.get("id", "")
@@ -741,7 +1266,18 @@ WantedBy=multi-user.target
         run("apt-get", "install", "-y", "-qq", "python3-cryptography", "python3-socks", timeout_sec=60)
 
     launcher = f"""#!/usr/bin/env python3
-import json, os, signal, subprocess, sys
+import json, os, re, signal, subprocess, sys
+
+ad_tag = ""
+if os.path.exists("/etc/mtproxy/mtproxy.env"):
+    try:
+        for line in open("/etc/mtproxy/mtproxy.env", encoding="utf-8"):
+            if line.startswith("MTPROXY_TAG="):
+                cand = line.strip().split("=", 1)[1].strip("\\"'").lower()
+                if len(cand) == 32 and re.match(r"^[0-9a-f]{{32}}$", cand):
+                    ad_tag = cand
+    except Exception:
+        pass
 
 users = {{}}
 backend_ports = set()
@@ -758,7 +1294,7 @@ if os.path.exists("/etc/tproxy-server/profiles.json"):
             if b.startswith("127.0.0.1:"):
                 try:
                     bp = int(b.split(":", 1)[1])
-                    if bp >= {XRAY_MTPROXY_BASE_PORT}:
+                    if {XRAY_MTPROXY_BASE_PORT} <= bp < {REMOTE_AD_TUNNEL_PORT}:
                         backend_ports.add(bp)
                 except ValueError:
                     pass
@@ -811,6 +1347,8 @@ for bp in sorted(backend_ports):
         f.write("MASK = False\\n")
         f.write("SOCKS5_HOST = '127.0.0.1'\\n")
         f.write(f"SOCKS5_PORT = {{sp}}\\n")
+        if ad_tag:
+            f.write(f"AD_TAG = '{{ad_tag}}'\\n")
         f.write("MODES = {{'classic': True, 'secure': True, 'tls': False}}\\n")
         f.write("USERS = " + json.dumps(users) + "\\n")
     procs.append(subprocess.Popen(["/usr/bin/python3", "/opt/mtprotoproxy/mtprotoproxy.py", cfg_path]))
@@ -941,17 +1479,32 @@ class Handler(BaseHTTPRequestHandler):
             admin, a_code = run("systemctl", "is-active", "tproxy-admin.service")
             mtproxy, m_code = run("systemctl", "is-active", "mtproxy.service")
             warp, _ = run("warp-cli", "status")
+            cdn_ok, cdn_stats = query_cdn_bridge("/stats")
             self.send_json(200, {
                 "ok": (r_code == 0 and a_code == 0 and m_code == 0),
                 "relay": relay or "unknown",
                 "admin": admin or "unknown",
                 "mtproxy": mtproxy or "unknown",
                 "warp": is_warp_connected(warp),
+                "cdn_active": cdn_ok,
+                "cdn_nginx": is_nginx_cdn_enabled() if os.name != "nt" else False,
+                "cdn_online_devices": int(cdn_stats.get("online_devices", 0)) if cdn_ok else 0,
+                "cdn_online_ips": int(cdn_stats.get("online_ips", 0)) if cdn_ok else 0,
+                "cdn_online_cdn": int(cdn_stats.get("online_cdn", 0)) if cdn_ok else 0,
+                "cdn_bytes_down": int(cdn_stats.get("total_bytes_down", 0)) if cdn_ok else 0,
+                "cdn_bytes_up": int(cdn_stats.get("total_bytes_up", 0)) if cdn_ok else 0,
+                "cdn_today_bytes": int(cdn_stats.get("today_bytes", 0)) if cdn_ok else 0,
                 "hostname": self.get_hostname(),
                 "base_path": get_base_path(),
                 "admin_path": ADMIN_PATH,
                 "time": int(time.time())
             })
+        elif path == "/api/cdn":
+            self.send_json(200, get_cdn_full_status())
+        elif path == "/api/telemetry":
+            query = parse_qs(url.query)
+            rng = query.get("range", ["15m"])[0]
+            self.send_json(200, get_telemetry_payload(rng))
         elif path == "/api/metrics":
             self.send_json(200, read_metrics())
         elif path == "/api/logs":
@@ -966,7 +1519,14 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/protocols":
             self.send_json(200, {"protocols": list(PROTOCOLS)})
         elif path == "/api/promo":
-            self.send_json(200, {"tag": get_promo_tag()})
+            tag = get_promo_tag()
+            profs = load_profiles_data()
+            remote_ad = load_remote_ad_tunnel()
+            self.send_json(200, {
+                "tag": tag,
+                "remote_tunnel": remote_ad,
+                "install_cmd": build_remote_mtproxy_install_cmd(tag=tag, profiles=profs)
+            })
         elif path == "/api/basepath":
             self.send_json(200, {"base_path": get_base_path(), "hostname": self.get_hostname()})
         elif path == "/api/site":
@@ -990,9 +1550,12 @@ class Handler(BaseHTTPRequestHandler):
             host = self.get_hostname()
             bp = get_base_path()
             paths_map = load_json_dict(PROFILE_PATHS_FILE)
+            quotas_map = load_json_dict(PROFILE_QUOTAS_FILE)
             metrics_data = read_metrics()
             prof_sessions = metrics_data.get("profile_sessions", {})
             total_live = int(metrics_data.get("values", {}).get("tproxy_sessions_live", 0))
+            cdn_ok, cdn_stats = query_cdn_bridge("/stats")
+            prof_traffic = cdn_stats.get("profile_traffic", {}) if cdn_ok else {}
 
             enriched = []
             for p in profiles:
@@ -1000,27 +1563,64 @@ class Handler(BaseHTTPRequestHandler):
                 name = p.get("name", "")
                 limits = p.get("limits") or {}
                 custom_path = str(paths_map.get(name, "")).strip("/")
+                pq = quotas_map.get(name) if isinstance(quotas_map.get(name), dict) else {}
                 eff_bp = custom_path or bp
                 srv = f"{host}/{eff_bp}" if eff_bp else host
                 srv_enc = quote(srv, safe="")
-                
+                backend_val = p.get("backend", "127.0.0.1:9067")
+
                 active_count = prof_sessions.get(name, 0)
                 if not prof_sessions and len(profiles) == 1 and total_live > 0:
                     active_count = total_live
+
+                pt = prof_traffic.get(name, {})
+                b_down = int(pt.get("bytes_down", 0))
+                b_up = int(pt.get("bytes_up", 0))
+                d_down = int(pt.get("day_down", 0))
+                d_up = int(pt.get("day_up", 0))
+                cdn_devs = int(pt.get("online_devices", 0))
+                cdn_tot_devs = int(pt.get("total_devices", 0))
+                cdn_ips = pt.get("ips", [])
+
+                if backend_val == DIRECT_BACKEND:
+                    route_type = "direct"
+                elif backend_val == REMOTE_AD_BACKEND:
+                    route_type = "remote_ad"
+                else:
+                    route_type = "xray"
 
                 enriched.append({
                     "name": name,
                     "secret": sec,
                     "carrier_mode": p.get("carrier_mode", "https"),
-                    "backend": p.get("backend", "127.0.0.1:9067"),
+                    "backend": backend_val,
+                    "route_type": route_type,
                     "custom_path": custom_path,
                     "max_sessions": limits.get("max_sessions", 0),
                     "max_streams": limits.get("max_streams", 0),
+                    "quota_bytes": int(pq.get("quota_bytes", 0) or 0),
+                    "quota_period": str(pq.get("period", "inherit") or "inherit"),
+                    "quota_override_global": bool(pq.get("override_global", False)),
                     "active_sessions": active_count,
+                    "cdn_online_devices": cdn_devs,
+                    "cdn_total_devices": cdn_tot_devs,
+                    "cdn_ips": cdn_ips,
+                    "bytes_down": b_down,
+                    "bytes_up": b_up,
+                    "total_bytes": b_down + b_up,
+                    "day_down": d_down,
+                    "day_up": d_up,
+                    "day_bytes": d_down + d_up,
                     "link_https": f"https://t.me/webproxy?server={srv_enc}&secret={sec}",
                     "link_tg": f"tg://webproxy?server={srv_enc}&secret={sec}"
                 })
-            self.send_json(200, {"profiles": enriched, "hostname": host, "base_path": bp, "total_sessions_live": total_live})
+            self.send_json(200, {
+                "profiles": enriched,
+                "hostname": host,
+                "base_path": bp,
+                "total_sessions_live": total_live,
+                "cdn_active": cdn_ok
+            })
         elif path == "/api/warp":
             installed = shutil.which("warp-cli") is not None
             output, _ = run("warp-cli", "status") if installed else ("warp-cli не установлен", 1)
@@ -1052,17 +1652,26 @@ class Handler(BaseHTTPRequestHandler):
             for it in store.get("items", []):
                 it["address"] = extract_outbound_address(it.get("outbound", {}))
             routing_map = load_json_dict(XRAY_ROUTING_FILE)
+            remote_ad = load_remote_ad_tunnel()
             profs = load_profiles_data()
-            prof_routes = [
-                {
+            prof_routes = []
+            for p in profs:
+                b_val = str(p.get("backend", DIRECT_BACKEND))
+                is_remote_ad = (b_val == REMOTE_AD_BACKEND)
+                via_x = (b_val != DIRECT_BACKEND)
+                if is_remote_ad:
+                    ob_id = "remote_ad"
+                elif via_x:
+                    ob_id = routing_map.get(p.get("name", ""), store.get("active_id", ""))
+                else:
+                    ob_id = ""
+                prof_routes.append({
                     "name": p.get("name", ""),
                     "carrier_mode": p.get("carrier_mode", "https"),
-                    "backend": p.get("backend", DIRECT_BACKEND),
-                    "via_xray": str(p.get("backend", DIRECT_BACKEND)) != DIRECT_BACKEND,
-                    "outbound_id": routing_map.get(p.get("name", ""), store.get("active_id", "")) if str(p.get("backend", DIRECT_BACKEND)) != DIRECT_BACKEND else ""
-                }
-                for p in profs
-            ]
+                    "backend": b_val,
+                    "via_xray": via_x,
+                    "outbound_id": ob_id
+                })
             self.send_json(200, {
                 "installed": installed,
                 "version": ver,
@@ -1072,6 +1681,7 @@ class Handler(BaseHTTPRequestHandler):
                 "http_port": XRAY_HTTP_PORT,
                 "xray_backend": XRAY_BACKEND,
                 "direct_backend": DIRECT_BACKEND,
+                "remote_ad": remote_ad,
                 "store": store,
                 "profiles": prof_routes
             })
@@ -1115,7 +1725,135 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.body_json()
                 tag = str(data.get("tag", "")).strip()
                 saved_tag = set_promo_tag(tag)
-                self.send_json(200, {"ok": True, "tag": saved_tag})
+                self.send_json(200, {
+                    "ok": True,
+                    "tag": saved_tag,
+                    "install_cmd": build_remote_mtproxy_install_cmd(tag=saved_tag)
+                })
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/promo/diagnose":
+            try:
+                self.send_json(200, diagnose_promo_setup())
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/promo/fix_direct":
+            try:
+                ensure_mtproxy_launcher()
+                profiles = load_profiles_data()
+                for p in profiles:
+                    p["backend"] = DIRECT_BACKEND
+                routing_map = {}
+                save_json_dict(XRAY_ROUTING_FILE, routing_map)
+                saved = save_profiles_data(profiles)
+                self.send_json(200, {"ok": True, "profiles": saved})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/promo/remote_tunnel":
+            try:
+                data = self.body_json()
+                enabled = bool(data.get("enabled", False))
+                remote_addr = str(data.get("remote_addr", "")).strip()
+                apply_all = bool(data.get("apply_to_profiles", True))
+                if enabled:
+                    if ":" not in remote_addr:
+                        remote_addr = f"{remote_addr}:9067"
+                    rh, rp_str = remote_addr.rsplit(":", 1)
+                    rp = int(rp_str)
+                    if not rh or rp <= 0 or rp > 65535:
+                        raise ValueError("Укажите корректный адрес IP:PORT зарубежного MTProxy (например 185.10.20.30:9067)")
+                    if not find_xray_bin():
+                        raise ValueError("Сначала установите и настройте исходящий Xray во вкладке «Xray Роутинг»")
+                cfg_obj = {"enabled": enabled, "remote_addr": remote_addr}
+                save_json_dict(REMOTE_AD_MTPROXY_FILE, cfg_obj)
+
+                store = load_xray_store()
+                active = next((x for x in store.get("items", []) if x["id"] == store.get("active_id")), None)
+                if active:
+                    write_xray_config(active["outbound"])
+                    ensure_xray_services()
+                    run("systemctl", "enable", "--now", "tproxy-xray.service")
+                    run("systemctl", "restart", "tproxy-xray.service")
+                elif enabled:
+                    raise ValueError("Во вкладке «Xray Роутинг» не выбран активный исходящий сервер (VLESS/Hysteria2)")
+
+                profiles = load_profiles_data()
+                if enabled and apply_all:
+                    for p in profiles:
+                        p["backend"] = REMOTE_AD_BACKEND
+                    save_profiles_data(profiles)
+                elif not enabled:
+                    changed = False
+                    for p in profiles:
+                        if p.get("backend") == REMOTE_AD_BACKEND:
+                            p["backend"] = DIRECT_BACKEND
+                            changed = True
+                    if changed:
+                        save_profiles_data(profiles)
+                self.send_json(200, {"ok": True, "remote_tunnel": load_remote_ad_tunnel()})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/cdn/settings":
+            try:
+                data = self.body_json()
+                ok, res = query_cdn_bridge("/settings", method="POST", payload=data)
+                if not ok:
+                    raise ValueError("Служба tproxy-cdn-bridge не запущена: " + str(res.get("error", "")))
+                self.send_json(200, res)
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/cdn/client":
+            try:
+                data = self.body_json()
+                ok, res = query_cdn_bridge("/client", method="POST", payload=data)
+                if not ok:
+                    raise ValueError("Служба tproxy-cdn-bridge не запущена: " + str(res.get("error", "")))
+                self.send_json(200, res)
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/cdn/ban":
+            try:
+                data = self.body_json()
+                ok, res = query_cdn_bridge("/ban", method="POST", payload=data)
+                if not ok:
+                    raise ValueError("Служба tproxy-cdn-bridge не запущена")
+                self.send_json(200, res)
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/cdn/reset":
+            try:
+                data = self.body_json()
+                ok, res = query_cdn_bridge("/reset", method="POST", payload=data)
+                if not ok:
+                    raise ValueError("Служба tproxy-cdn-bridge не запущена")
+                self.send_json(200, res)
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/cdn/action":
+            try:
+                action = str(self.body_json().get("action", "")).strip()
+                if action == "install":
+                    install_or_update_cdn_bridge(enable_nginx=True)
+                    time.sleep(0.5)
+                    self.send_json(200, {"ok": True, "status": get_cdn_full_status()})
+                elif action == "enable_nginx":
+                    if not os.path.isfile("/etc/systemd/system/tproxy-cdn-bridge.service"):
+                        install_or_update_cdn_bridge(enable_nginx=True)
+                    else:
+                        run("systemctl", "enable", "--now", "tproxy-cdn-bridge.service")
+                        switch_nginx_cdn_bridge(True)
+                    self.send_json(200, {"ok": True, "status": get_cdn_full_status()})
+                elif action == "disable_nginx":
+                    switch_nginx_cdn_bridge(False)
+                    self.send_json(200, {"ok": True, "status": get_cdn_full_status()})
+                elif action in ("start", "stop", "restart"):
+                    if action == "stop":
+                        switch_nginx_cdn_bridge(False)
+                    out, code = run("systemctl", action, "tproxy-cdn-bridge.service")
+                    time.sleep(0.4)
+                    self.send_json(200 if code == 0 else 500, {"ok": code == 0, "details": out, "status": get_cdn_full_status()})
+                else:
+                    raise ValueError("Допустимы: install, enable_nginx, disable_nginx, start, stop, restart")
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
         elif path == "/api/basepath":
@@ -1239,6 +1977,20 @@ class Handler(BaseHTTPRequestHandler):
                     pmap[name] = custom_path
                     save_json_dict(PROFILE_PATHS_FILE, pmap)
                     sync_nginx_profile_paths(pmap)
+                if "quota_period" in data or "quota_bytes" in data:
+                    qmap = load_json_dict(PROFILE_QUOTAS_FILE)
+                    qper = str(data.get("quota_period", "inherit") or "inherit").strip().lower()
+                    qbytes = max(0, int(data.get("quota_bytes", 0) or 0))
+                    if qper == "inherit":
+                        qmap.pop(name, None)
+                    elif qper == "unlimited":
+                        qmap[name] = {"quota_bytes": 0, "period": "unlimited", "override_global": True}
+                    else:
+                        if qbytes > 0:
+                            qmap[name] = {"quota_bytes": qbytes, "period": qper if qper in ("daily", "monthly", "total") else "daily", "override_global": False}
+                        else:
+                            qmap.pop(name, None)
+                    save_json_dict(PROFILE_QUOTAS_FILE, qmap)
                 self.send_json(200, {"ok": True, "profiles": saved})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
@@ -1288,6 +2040,23 @@ class Handler(BaseHTTPRequestHandler):
                         pmap.pop(name, None)
                     save_json_dict(PROFILE_PATHS_FILE, pmap)
                     sync_nginx_profile_paths(pmap)
+                qmap = load_json_dict(PROFILE_QUOTAS_FILE)
+                if orig_name != name and orig_name in qmap:
+                    qmap[name] = qmap.pop(orig_name)
+                    save_json_dict(PROFILE_QUOTAS_FILE, qmap)
+                if "quota_period" in data or "quota_bytes" in data:
+                    qper = str(data.get("quota_period", "inherit") or "inherit").strip().lower()
+                    qbytes = max(0, int(data.get("quota_bytes", 0) or 0))
+                    if qper == "inherit":
+                        qmap.pop(name, None)
+                    elif qper == "unlimited":
+                        qmap[name] = {"quota_bytes": 0, "period": "unlimited", "override_global": True}
+                    else:
+                        if qbytes > 0:
+                            qmap[name] = {"quota_bytes": qbytes, "period": qper if qper in ("daily", "monthly", "total") else "daily", "override_global": False}
+                        else:
+                            qmap.pop(name, None)
+                    save_json_dict(PROFILE_QUOTAS_FILE, qmap)
                 self.send_json(200, {"ok": True, "profiles": saved})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
@@ -1302,6 +2071,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not filtered:
                     raise ValueError("Нельзя удалить единственный профиль")
                 saved = save_profiles_data(filtered)
+                qmap = load_json_dict(PROFILE_QUOTAS_FILE)
+                if name in qmap:
+                    qmap.pop(name, None)
+                    save_json_dict(PROFILE_QUOTAS_FILE, qmap)
                 self.send_json(200, {"ok": True, "profiles": saved})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
@@ -1441,6 +2214,9 @@ class Handler(BaseHTTPRequestHandler):
                         if not choice or choice == "direct":
                             p["backend"] = DIRECT_BACKEND
                             routing_map.pop(pname, None)
+                        elif choice == "remote_ad":
+                            p["backend"] = REMOTE_AD_BACKEND
+                            routing_map.pop(pname, None)
                         else:
                             if choice == "active":
                                 choice = store.get("active_id", "")
@@ -1503,11 +2279,271 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
 
 
+def _read_linux_cpu_percent():
+    if not os.path.exists("/proc/stat"):
+        return 0.0
+    try:
+        with open("/proc/stat", "r", encoding="ascii", errors="ignore") as f:
+            first = f.readline().split()
+        if not first or first[0] != "cpu":
+            return 0.0
+        nums = [int(x) for x in first[1:9]]
+        idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+        total = sum(nums)
+        prev_tot = _TELEM_STATE["cpu_total"]
+        prev_idle = _TELEM_STATE["cpu_idle"]
+        _TELEM_STATE["cpu_total"] = total
+        _TELEM_STATE["cpu_idle"] = idle
+        if prev_tot > 0 and total > prev_tot:
+            dtot = total - prev_tot
+            didle = idle - prev_idle
+            return round(max(0.0, min(100.0, (1.0 - (didle / dtot)) * 100.0)), 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _read_linux_ram():
+    if not os.path.exists("/proc/meminfo"):
+        return 0.0
+    try:
+        mem_total = 0
+        mem_avail = 0
+        with open("/proc/meminfo", "r", encoding="ascii", errors="ignore") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total = int(line.split()[1]) * 1024
+                elif line.startswith("MemAvailable:"):
+                    mem_avail = int(line.split()[1]) * 1024
+                if mem_total and mem_avail:
+                    break
+        if mem_total > 0:
+            used = max(0, mem_total - mem_avail)
+            _TELEM_STATE["ram_total_bytes"] = mem_total
+            _TELEM_STATE["ram_used_bytes"] = used
+            return round((used * 100.0) / mem_total, 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _read_linux_nic_bytes():
+    if not os.path.exists("/proc/net/dev"):
+        return 0, 0
+    rx_sum = 0
+    tx_sum = 0
+    try:
+        with open("/proc/net/dev", "r", encoding="ascii", errors="ignore") as f:
+            for line in f.readlines()[2:]:
+                if ":" not in line:
+                    continue
+                iface, rest = line.split(":", 1)
+                iface = iface.strip()
+                if iface == "lo" or iface.startswith(("docker", "veth", "br-", "tun", "wg", "CloudflareWARP")):
+                    continue
+                cols = rest.split()
+                if len(cols) >= 9:
+                    rx_sum += int(cols[0])
+                    tx_sum += int(cols[8])
+    except Exception:
+        pass
+    return rx_sum, tx_sum
+
+
+def load_telemetry_history():
+    if not os.path.exists(TELEMETRY_FILE):
+        return
+    try:
+        with open(TELEMETRY_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return
+        with TELEM_LOCK:
+            for pt in raw.get("fast", [])[-720:]:
+                if isinstance(pt, dict) and "ts" in pt:
+                    TELEM_FAST.append(pt)
+            for pt in raw.get("long", [])[-1440:]:
+                if isinstance(pt, dict) and "ts" in pt:
+                    TELEM_LONG.append(pt)
+    except Exception:
+        pass
+
+
+def save_telemetry_history():
+    try:
+        os.makedirs(os.path.dirname(TELEMETRY_FILE), exist_ok=True)
+        with TELEM_LOCK:
+            payload = {"fast": list(TELEM_FAST), "long": list(TELEM_LONG)}
+        tmp = TELEMETRY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, TELEMETRY_FILE)
+    except Exception:
+        pass
+
+
+def sample_telemetry_once():
+    now = time.time()
+    dt = now - _TELEM_STATE["last_ts"] if _TELEM_STATE["last_ts"] > 0 else 0.0
+    _TELEM_STATE["last_ts"] = now
+
+    try:
+        l1, l5, l15 = os.getloadavg()
+    except (AttributeError, OSError):
+        l1, l5, l15 = 0.0, 0.0, 0.0
+
+    cpu_pct = _read_linux_cpu_percent()
+    ram_pct = _read_linux_ram()
+    nic_rx_tot, nic_tx_tot = _read_linux_nic_bytes()
+
+    nic_rx_bps = 0
+    nic_tx_bps = 0
+    if dt > 0.5 and _TELEM_STATE["nic_rx"] is not None:
+        if nic_rx_tot >= _TELEM_STATE["nic_rx"]:
+            nic_rx_bps = int((nic_rx_tot - _TELEM_STATE["nic_rx"]) / dt)
+        if nic_tx_tot >= _TELEM_STATE["nic_tx"]:
+            nic_tx_bps = int((nic_tx_tot - _TELEM_STATE["nic_tx"]) / dt)
+    _TELEM_STATE["nic_rx"] = nic_rx_tot
+    _TELEM_STATE["nic_tx"] = nic_tx_tot
+
+    cdn_ok, cdn_stats = query_cdn_bridge("/stats")
+    online_devs = int(cdn_stats.get("online_devices", 0)) if cdn_ok else 0
+    online_cdn = int(cdn_stats.get("online_cdn", 0)) if cdn_ok else 0
+    cdn_rx_bps = 0
+    cdn_tx_bps = 0
+    if cdn_ok:
+        crx = int(cdn_stats.get("total_bytes_down", 0))
+        ctx = int(cdn_stats.get("total_bytes_up", 0))
+        if dt > 0.5 and _TELEM_STATE["cdn_rx"] is not None:
+            if crx >= _TELEM_STATE["cdn_rx"]:
+                cdn_rx_bps = int((crx - _TELEM_STATE["cdn_rx"]) / dt)
+            if ctx >= _TELEM_STATE["cdn_tx"]:
+                cdn_tx_bps = int((ctx - _TELEM_STATE["cdn_tx"]) / dt)
+        _TELEM_STATE["cdn_rx"] = crx
+        _TELEM_STATE["cdn_tx"] = ctx
+
+    m = read_metrics()
+    mvals = m.get("values", {}) if m.get("available") else {}
+    live_sess = int(mvals.get("tproxy_sessions_live", 0))
+    live_streams = int(mvals.get("tproxy_streams_live", 0))
+    tp_rx_bps = 0
+    tp_tx_bps = 0
+    if m.get("available"):
+        # Sum any tproxy_bytes_down_total / tproxy_bytes_up_total labels
+        tp_down_tot = sum(v for k, v in mvals.items() if "bytes_down" in k)
+        tp_up_tot = sum(v for k, v in mvals.items() if "bytes_up" in k)
+        if dt > 0.5 and _TELEM_STATE["tp_rx"] is not None:
+            if tp_down_tot >= _TELEM_STATE["tp_rx"]:
+                tp_rx_bps = int((tp_down_tot - _TELEM_STATE["tp_rx"]) / dt)
+            if tp_up_tot >= _TELEM_STATE["tp_tx"]:
+                tp_tx_bps = int((tp_up_tot - _TELEM_STATE["tp_tx"]) / dt)
+        _TELEM_STATE["tp_rx"] = tp_down_tot
+        _TELEM_STATE["tp_tx"] = tp_up_tot
+
+    eff_rx = cdn_rx_bps if cdn_ok else (tp_rx_bps or nic_rx_bps)
+    eff_tx = cdn_tx_bps if cdn_ok else (tp_tx_bps or nic_tx_bps)
+
+    pt = {
+        "ts": int(now),
+        "l1": round(float(l1), 2),
+        "l5": round(float(l5), 2),
+        "l15": round(float(l15), 2),
+        "cpu": cpu_pct,
+        "ram": ram_pct,
+        "rx": eff_rx,
+        "tx": eff_tx,
+        "nrx": nic_rx_bps,
+        "ntx": nic_tx_bps,
+        "dev": online_devs if cdn_ok else live_sess,
+        "cdn": online_cdn,
+        "ses": live_sess,
+        "str": live_streams
+    }
+
+    bucket_min = int(now) // 60
+    with TELEM_LOCK:
+        TELEM_FAST.append(pt)
+        if bucket_min != _TELEM_STATE["last_long_bucket"]:
+            _TELEM_STATE["last_long_bucket"] = bucket_min
+            # Aggregate last ~12 fast samples into 1-minute point (preserving peak spikes!)
+            recent = list(TELEM_FAST)[-12:]
+            if recent:
+                agg = {
+                    "ts": int(now),
+                    "l1": max(x["l1"] for x in recent),
+                    "l5": round(sum(x["l5"] for x in recent) / len(recent), 2),
+                    "l15": round(sum(x["l15"] for x in recent) / len(recent), 2),
+                    "cpu": max(x["cpu"] for x in recent),
+                    "ram": round(sum(x["ram"] for x in recent) / len(recent), 1),
+                    "rx": max(x["rx"] for x in recent),
+                    "tx": max(x["tx"] for x in recent),
+                    "nrx": max(x["nrx"] for x in recent),
+                    "ntx": max(x["ntx"] for x in recent),
+                    "dev": max(x["dev"] for x in recent),
+                    "cdn": max(x["cdn"] for x in recent),
+                    "ses": max(x["ses"] for x in recent),
+                    "str": max(x["str"] for x in recent)
+                }
+                TELEM_LONG.append(agg)
+
+    if now - _TELEM_STATE["last_save_ts"] >= 60:
+        _TELEM_STATE["last_save_ts"] = now
+        save_telemetry_history()
+
+
+def telemetry_sampler_worker():
+    while True:
+        try:
+            sample_telemetry_once()
+        except Exception:
+            pass
+        time.sleep(5)
+
+
+def get_telemetry_payload(rng="15m"):
+    now = int(time.time())
+    rng = (rng or "15m").lower()
+    windows = {
+        "5m": (300, "fast", 5),
+        "15m": (900, "fast", 5),
+        "1h": (3600, "fast", 5),
+        "6h": (21600, "long", 60),
+        "24h": (86400, "long", 60),
+    }
+    win_sec, src_name, step_sec = windows.get(rng, (900, "fast", 5))
+    cutoff = now - win_sec
+    with TELEM_LOCK:
+        if src_name == "fast":
+            pts = [p for p in TELEM_FAST if p["ts"] >= cutoff]
+        else:
+            pts = [p for p in TELEM_LONG if p["ts"] >= cutoff]
+            # Append latest fast points after last minute bucket for live tail
+            last_ts = pts[-1]["ts"] if pts else cutoff
+            pts.extend([p for p in TELEM_FAST if p["ts"] > last_ts and p["ts"] >= cutoff])
+
+    return {
+        "ok": True,
+        "range": rng,
+        "step_sec": step_sec,
+        "cores": os.cpu_count() or 1,
+        "ram_total_gb": round(_TELEM_STATE["ram_total_bytes"] / (1024 ** 3), 2) if _TELEM_STATE["ram_total_bytes"] else 0,
+        "ram_used_gb": round(_TELEM_STATE["ram_used_bytes"] / (1024 ** 3), 2) if _TELEM_STATE["ram_used_bytes"] else 0,
+        "points": pts
+    }
+
+
 if __name__ == "__main__":
+    load_telemetry_history()
+    sample_telemetry_once()
+    atexit.register(save_telemetry_history)
+    telem_thr = threading.Thread(target=telemetry_sampler_worker, daemon=True)
+    telem_thr.start()
+
     server = ThreadingHTTPServer(("127.0.0.1", ADMIN_PORT), Handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        save_telemetry_history()
         server.server_close()

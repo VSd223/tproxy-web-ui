@@ -403,7 +403,7 @@ chmod 0644 /etc/mtproxy/mtproxy.env
 # ─── Python MTProxy Launcher ──────────────────────────────────────────
 cat > /usr/local/sbin/mtproxy-launcher <<'EOF'
 #!/usr/bin/env python3
-import json, os, re
+import json, os, re, socket, urllib.request
 
 env_file = "/etc/mtproxy/mtproxy.env"
 env_vars = {}
@@ -423,6 +423,7 @@ max_conn = env_vars.get("MTPROXY_MAX_CONNECTIONS", "4096")
 mt_port = env_vars.get("MTPROXY_PORT", "9067")
 stats_port = env_vars.get("MTPROXY_STATS_PORT", "8888")
 tag = env_vars.get("MTPROXY_TAG", "").strip().lower()
+nat_override = env_vars.get("MTPROXY_NAT_INFO", "").strip()
 
 cmd = [
     "/opt/MTProxy/objs/bin/mtproto-proxy",
@@ -432,6 +433,33 @@ cmd = [
     "-C", str(max_conn),
     "-M", str(workers),
 ]
+
+if not nat_override:
+    local_ip = ""
+    pub_ip = env_vars.get("MTPROXY_PUBLIC_IP", "").strip()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(1.5)
+        s.connect(("8.8.8.8", 80))
+        local_ip = s.getsockname()[0]
+        s.close()
+    except Exception:
+        pass
+    if local_ip and not pub_ip:
+        for u in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+            try:
+                with urllib.request.urlopen(u, timeout=2.5) as r:
+                    cand = r.read(64).decode("ascii", "ignore").strip()
+                if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", cand):
+                    pub_ip = cand
+                    break
+            except Exception:
+                pass
+    if local_ip and pub_ip and local_ip != pub_ip and not local_ip.startswith("127."):
+        nat_override = f"{local_ip}:{pub_ip}"
+
+if nat_override and ":" in nat_override:
+    cmd.extend(["--nat-info", nat_override])
 
 secrets_found = set()
 profiles_file = "/etc/tproxy-server/profiles.json"
@@ -469,9 +497,10 @@ chmod -R a+rX "$PUBLIC_DIR" /opt/tproxy-sites
 
 # ─── Install Admin Panel API & Web UI ───────────────────────────────────
 install -m 0755 "${DEPLOY_DIR}/admin/admin.py" /opt/tproxy-admin/admin.py
+[[ -f "${DEPLOY_DIR}/admin/cdn_bridge.py" ]] && install -m 0755 "${DEPLOY_DIR}/admin/cdn_bridge.py" /opt/tproxy-admin/cdn_bridge.py
 install -m 0755 "${DEPLOY_DIR}/admin/adminctl.py" /usr/local/sbin/tproxy-admin
 install -m 0644 "${DEPLOY_DIR}/admin/admin.html" /opt/tproxy-admin/admin.html
-sed -i 's/\r$//' /usr/local/sbin/tproxy-admin /opt/tproxy-admin/admin.py /opt/tproxy-admin/admin.html /usr/local/sbin/mtproxy-launcher 2>/dev/null || true
+sed -i 's/\r$//' /usr/local/sbin/tproxy-admin /opt/tproxy-admin/admin.py /opt/tproxy-admin/cdn_bridge.py /opt/tproxy-admin/admin.html /usr/local/sbin/mtproxy-launcher 2>/dev/null || true
 
 if [[ ! -s /etc/tproxy-admin.env ]]; then
   cat > /etc/tproxy-admin.env <<AEOF

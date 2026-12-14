@@ -131,20 +131,24 @@ def set_promo_channel():
         print("Ошибка: Тег должен состоять ровно из 32 hex-символов!")
         return
 
-    workers = "1"
-    max_conn = "4096"
+    env_map = {
+        "MTPROXY_WORKERS": "1",
+        "MTPROXY_MAX_CONNECTIONS": "4096",
+        "MTPROXY_PORT": "9067",
+        "MTPROXY_STATS_PORT": "8888",
+    }
     if os.path.exists(MTPROXY_ENV):
         with open(MTPROXY_ENV, "r", encoding="utf-8") as f:
             for line in f:
-                if line.startswith("MTPROXY_WORKERS="):
-                    workers = line.strip().split("=", 1)[1].strip('"\'')
-                elif line.startswith("MTPROXY_MAX_CONNECTIONS="):
-                    max_conn = line.strip().split("=", 1)[1].strip('"\'')
+                s = line.strip()
+                if s and not s.startswith("#") and "=" in s:
+                    k, v = s.split("=", 1)
+                    env_map[k.strip()] = v.strip().strip('"\'')
+    env_map["MTPROXY_TAG"] = tag
 
     with open(MTPROXY_ENV, "w", encoding="utf-8") as f:
-        f.write(f"MTPROXY_WORKERS={workers}\n")
-        f.write(f"MTPROXY_MAX_CONNECTIONS={max_conn}\n")
-        f.write(f"MTPROXY_TAG={tag}\n")
+        for k, v in env_map.items():
+            f.write(f"{k}={v}\n")
     
     run("systemctl", "restart", "mtproxy.service")
     print(f"Спонсорский тег установлен: {tag or 'отключен'}")
