@@ -57,6 +57,7 @@ PROFILE_QUOTAS_FILE = "/etc/tproxy-server/profile_quotas.json"
 REMOTE_AD_MTPROXY_FILE = "/etc/tproxy-server/remote_ad_mtproxy.json"
 AD_REDIRECTS_FILE = "/etc/tproxy-server/ad_redirects.json"
 PUBLIC_STATUS_FILE = "/etc/tproxy-server/public_status.json"
+DISABLED_PROFILES_FILE = "/etc/tproxy-server/disabled_profiles.json"
 XRAY_SOCKS_PORT = 11808
 XRAY_HTTP_PORT = 11809
 XRAY_TPROXY_PORT = 12346
@@ -372,6 +373,28 @@ def load_profiles_data():
         return data.get("profiles", [])
     except Exception:
         return []
+
+
+def load_disabled_profiles():
+    try:
+        if os.path.exists(DISABLED_PROFILES_FILE):
+            with open(DISABLED_PROFILES_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+                return data["profiles"]
+            if isinstance(data, list):
+                return data
+    except Exception:
+        pass
+    return []
+
+
+def save_disabled_profiles(profiles_list):
+    os.makedirs(os.path.dirname(DISABLED_PROFILES_FILE), exist_ok=True)
+    tmp = DISABLED_PROFILES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"profiles": list(profiles_list or [])}, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, DISABLED_PROFILES_FILE)
 
 
 def normalize_profile_secret(raw_secret, name=""):
@@ -2072,7 +2095,9 @@ class Handler(BaseHTTPRequestHandler):
                 "presets": [{"key": k, "name": v} for k, v in PRESET_NAMES.items()]
             })
         elif path == "/api/profiles":
-            profiles = load_profiles_data()
+            active_profiles = load_profiles_data()
+            disabled_profiles = load_disabled_profiles()
+            profiles = [dict(p, _enabled=True) for p in active_profiles] + [dict(p, _enabled=False) for p in disabled_profiles]
             host = self.get_hostname()
             bp = get_base_path()
             paths_map = load_json_dict(PROFILE_PATHS_FILE)
@@ -2129,6 +2154,7 @@ class Handler(BaseHTTPRequestHandler):
                 sec_b64u = secret_to_webproxy_b64u(sec)
                 enriched.append({
                     "name": name,
+                    "enabled": bool(p.get("_enabled", True)),
                     "secret": sec,
                     "secret_b64u": sec_b64u,
                     "carrier_mode": p.get("carrier_mode", "https"),
@@ -2861,12 +2887,52 @@ class Handler(BaseHTTPRequestHandler):
                 })
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
+        elif path == "/api/profiles/toggle":
+            try:
+                data = self.body_json()
+                name = str(data.get("name", "")).strip()
+                if not name:
+                    raise ValueError("Имя конфига не указано")
+                active = load_profiles_data()
+                disabled = load_disabled_profiles()
+                in_active = next((p for p in active if p.get("name") == name), None)
+                in_disabled = next((p for p in disabled if p.get("name") == name), None)
+                if not in_active and not in_disabled:
+                    raise ValueError(f"Конфиг «{name}» не найден")
+
+                want_enabled = bool(data["enabled"]) if "enabled" in data else (in_disabled is not None)
+                if want_enabled:
+                    if in_disabled:
+                        disabled = [p for p in disabled if p.get("name") != name]
+                        if not in_active:
+                            active.append(in_disabled)
+                        save_disabled_profiles(disabled)
+                        save_profiles_data(active)
+                        sync_mtproxy_secrets()
+                        reload_tproxy()
+                    self.send_json(200, {"ok": True, "name": name, "enabled": True})
+                else:
+                    if in_active:
+                        active = [p for p in active if p.get("name") != name]
+                        if not in_disabled:
+                            disabled.append(in_active)
+                        save_profiles_data(active)
+                        save_disabled_profiles(disabled)
+                        sync_mtproxy_secrets()
+                        reload_tproxy()
+                    self.send_json(200, {"ok": True, "name": name, "enabled": False})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
         elif path == "/api/profiles/delete":
             try:
                 data = self.body_json()
                 name = str(data.get("name", "")).strip()
                 current = load_profiles_data()
                 filtered = [p for p in current if p.get("name") != name]
+                disabled = load_disabled_profiles()
+                dis_filtered = [p for p in disabled if p.get("name") != name]
+                if len(dis_filtered) != len(disabled):
+                    save_disabled_profiles(dis_filtered)
                 if len(filtered) == len(current):
                     raise ValueError(f"Профиль {name} не найден")
                 if not filtered:

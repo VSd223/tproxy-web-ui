@@ -49,6 +49,11 @@ html[data-theme="light"] .btn-primary,html[data-theme="light"] .btn-success,html
 body, .card, .stat-card, .sidebar, .topbar, .btn, .modal{transition:background-color .22s ease, border-color .22s ease, color .18s ease, transform .15s ease, box-shadow .2s ease}
 .card:hover{border-color:color-mix(in srgb, var(--border) 70%, var(--accent) 30%)}
 .stat-card:hover{transform:translateY(-2px);box-shadow:0 8px 22px rgba(0,0,0,.18)}
+.btn{transition:transform .14s ease, box-shadow .16s ease, opacity .15s ease, background-color .16s ease}
+.btn:hover{transform:translateY(-1px)}
+.btn:active{transform:translateY(0) scale(.98)}
+tbody tr{transition:background-color .16s ease, opacity .2s ease}
+tr.disabled-row{opacity:.58;filter:saturate(.65)}
 .modal-backdrop.open .modal{animation:modalPop .2s cubic-bezier(.16,1,.3,1)}
 @keyframes modalPop{from{opacity:0;transform:scale(.96) translateY(8px)}to{opacity:1;transform:none}}
 .theme-sel{background:var(--bg-card);border:1px solid var(--border);color:var(--text);padding:5px 9px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;width:auto}
@@ -1628,6 +1633,21 @@ async function submitClientForm(){
   }catch(err){ showToast(err.message); }
 }
 
+async function toggleClientConfig(name, enabled){
+  try{
+    await api("api/profiles/toggle", {
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({ name, enabled: Boolean(enabled) })
+    });
+    showToast(enabled ? `Конфиг «${name}» включён` : `Конфиг «${name}» отключён (больше не работает)`);
+    await loadProfiles();
+  }catch(err){
+    showToast("Ошибка: " + err.message);
+    await loadProfiles();
+  }
+}
+
 async function deleteClient(name){
   if (!confirm(`Удалить конфигурацию "${name}"?`)) return;
   try{
@@ -1695,8 +1715,18 @@ async function loadProfiles(){
             </div>`
           : `<span style="color:var(--text-faint);font-size:12px;">0 Б</span>`;
         const pEncoded = encodeURIComponent(JSON.stringify(p));
-        return `<tr>
-          <td><strong style="color:#fff;">${escapeHtml(p.name)}</strong></td>
+        const isEnabled = p.enabled !== false;
+        const offBadge = isEnabled ? "" : `<span class="badge badge-danger" style="margin-left:6px;">Отключён</span>`;
+        return `<tr class="${isEnabled ? "" : "disabled-row"}">
+          <td>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <label class="ui-switch" title="${isEnabled ? "Отключить этот конфиг (перестанет работать)" : "Включить этот конфиг"}">
+                <input type="checkbox" ${isEnabled ? "checked" : ""} onchange="toggleClientConfig('${escapeHtml(p.name)}', this.checked)">
+                <span class="ui-slider"></span>
+              </label>
+              <strong style="color:#fff;">${escapeHtml(p.name)}</strong>${offBadge}
+            </div>
+          </td>
           <td><span class="badge badge-info">${escapeHtml(p.carrier_mode)}</span>${hostBadge}${routeBadge}</td>
           <td>${activeText}</td>
           <td>${trafficHtml}</td>
