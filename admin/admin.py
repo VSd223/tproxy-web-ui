@@ -714,7 +714,7 @@ def load_public_status_settings():
     defaults = {
         "enabled": True,
         "title": "Статус и стабильность прокси",
-        "subtitle": "Защищённый высокоскоростной доступ к Telegram через CDN и прямые узлы",
+        "subtitle": "Защищённый высокоскоростной доступ к Telegram",
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "stability_pct": "99.9%",
         "tg_channel": "",
@@ -772,6 +772,14 @@ def build_public_status_payload():
     online_direct = int(cdn_stats.get("online_direct", 0)) if cdn_ok else 0
     online_devices = int(cdn_stats.get("online_devices", 0)) if cdn_ok else 0
     online_total = max(online_devices, live_sess)
+    peak_online = int(cfg.get("peak_online", 0) or 0)
+    if online_total > peak_online:
+        peak_online = online_total
+        cfg["peak_online"] = peak_online
+        try:
+            save_public_status_settings(cfg)
+        except Exception:
+            pass
 
     with TELEM_LOCK:
         last_pt = TELEM_FAST[-1] if TELEM_FAST else {}
@@ -787,6 +795,7 @@ def build_public_status_payload():
         "uptime_sec": uptime_sec,
         "stability_pct": cfg.get("stability_pct", "99.9%"),
         "online_total": online_total if cfg.get("show_online_count", True) else None,
+        "peak_online": peak_online if cfg.get("show_online_count", True) else None,
         "online_cdn": online_cdn if cfg.get("show_online_count", True) else None,
         "online_direct": online_direct if cfg.get("show_online_count", True) else None,
         "show_online_count": bool(cfg.get("show_online_count", True)),
@@ -848,7 +857,7 @@ def render_public_status_html():
     </div>
     <div class="grid" id="stGrid">
       <div class="card"><div class="k">Держим сервер</div><div class="v" id="stUptime">—</div><div class="d" id="stStarted">Старт: —</div></div>
-      <div class="card" id="cardOnline"><div class="k">Подключено сейчас</div><div class="v" id="stOnline">—</div><div class="d">Активных подключений</div></div>
+      <div class="card" id="cardOnline"><div class="k">Подключено сейчас</div><div class="v" id="stOnline">—</div><div class="d" id="stPeak">Макс. онлайн: —</div></div>
       <div class="card"><div class="k">Стабильность</div><div class="v" id="stStab">99.9%</div><div class="d">Авто-переключение маршрутов</div></div>
       <div class="card" id="cardLoad" style="display:none;"><div class="k">Нагрузка узла</div><div class="v" id="stLoad">—</div><div class="d">CPU / RAM сервера</div></div>
     </div>
@@ -928,6 +937,7 @@ async function refresh(){
     if (d.show_online_count){
       co.style.display = "";
       document.getElementById("stOnline").textContent = String(d.online_total ?? 0);
+      document.getElementById("stPeak").textContent = `Макс. онлайн: ${d.peak_online ?? d.online_total ?? 0}`;
     } else { co.style.display = "none"; }
     const cl = document.getElementById("cardLoad");
     if (d.show_server_load){
