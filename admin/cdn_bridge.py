@@ -1873,6 +1873,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def _handle_websocket(self):
         parsed = urlparse(self.path)
+        clean_p = parsed.path.rstrip("/") or "/"
+        if method == "GET" and clean_p in ("/status", "/api/public_status"):
+            try:
+                adm_port = int(os.environ.get("ADMIN_PORT", "9090"))
+                req = Request(f"http://127.0.0.1:{adm_port}{clean_p}")
+                with urlopen(req, timeout=4) as r:
+                    body_b = r.read()
+                    ct = r.headers.get("Content-Type", "text/html; charset=utf-8" if clean_p == "/status" else "application/json; charset=utf-8")
+                    self._send_response(r.status, [("Content-Type", ct)], body_b, force_no_cache=True)
+                    return
+            except Exception:
+                pass
         qs = parse_qs(parsed.query, keep_blank_values=True)
         did = qs.get("_did", [""])[0]
         client_host_q = qs.get("_h", [""])[0]
@@ -1988,6 +2000,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
 
         parsed = urlparse(self.path)
+        clean_p = parsed.path.rstrip("/") or "/"
+        if method == "GET" and clean_p in ("/status", "/api/public_status"):
+            try:
+                adm_port = int(os.environ.get("ADMIN_PORT", "9090"))
+                req = Request(f"http://127.0.0.1:{adm_port}{clean_p}")
+                with urlopen(req, timeout=4) as r:
+                    body_b = r.read()
+                    ct = r.headers.get("Content-Type", "text/html; charset=utf-8" if clean_p == "/status" else "application/json; charset=utf-8")
+                    self._send_response(r.status, [("Content-Type", ct)], body_b, force_no_cache=True)
+                    return
+            except Exception:
+                pass
         qs = parse_qs(parsed.query, keep_blank_values=True)
         is_ws_get = (method == "GET" and "_ws" in qs)
         is_tunneled = (method == "GET" and "_m" in qs)
