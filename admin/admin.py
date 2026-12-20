@@ -14,6 +14,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -23,6 +24,16 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import Request, urlopen
+
+
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that ignores client disconnects instead of spamming tracebacks."""
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError, socket.timeout)):
+            return
+        super().handle_error(request, client_address)
 
 USERNAME = os.environ.get("ADMIN_USER", "admin")
 PASSWORD_HASH = os.environ.get("ADMIN_PASSWORD_HASH", "")
@@ -44,6 +55,7 @@ XRAY_ROUTING_FILE = "/etc/tproxy-server/xray_routing.json"
 PROFILE_PATHS_FILE = "/etc/tproxy-server/profile_paths.json"
 PROFILE_QUOTAS_FILE = "/etc/tproxy-server/profile_quotas.json"
 REMOTE_AD_MTPROXY_FILE = "/etc/tproxy-server/remote_ad_mtproxy.json"
+AD_REDIRECTS_FILE = "/etc/tproxy-server/ad_redirects.json"
 XRAY_SOCKS_PORT = 11808
 XRAY_HTTP_PORT = 11809
 XRAY_TPROXY_PORT = 12346
@@ -94,6 +106,52 @@ SEARCH_PRESET_DIRS = [
 MAX_BODY = 15 * 1024 * 1024
 PROTOCOLS = ("https", "https-lanes", "websocket", "websocket-lanes")
 SESSIONS = {}
+SESSION_KEY_FILE = "/var/lib/tproxy-admin/session.key"
+SESSION_TTL = 30 * 24 * 3600
+
+
+def _load_session_key():
+    try:
+        with open(SESSION_KEY_FILE, "rb") as stream:
+            key = stream.read()
+        if len(key) >= 32:
+            return key
+    except OSError:
+        pass
+    key = secrets.token_bytes(32)
+    try:
+        os.makedirs(os.path.dirname(SESSION_KEY_FILE), exist_ok=True)
+        handle = os.open(SESSION_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(key)
+    except OSError:
+        pass
+    return key
+
+
+SESSION_KEY = _load_session_key()
+
+
+def make_session_token():
+    payload = "%d.%s" % (int(time.time()) + SESSION_TTL, secrets.token_urlsafe(12))
+    signature = hmac.new(SESSION_KEY, payload.encode("utf-8"), hashlib.sha256).digest()
+    return payload + "." + base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
+
+
+def session_token_valid(token):
+    token = str(token or "").strip()
+    if not token:
+        return False
+    try:
+        payload, signature_b64 = token.rsplit(".", 1)
+        expires_at, _nonce = payload.split(".", 1)
+        expected = hmac.new(SESSION_KEY, payload.encode("utf-8"), hashlib.sha256).digest()
+        received = base64.urlsafe_b64decode(signature_b64 + "=" * (-len(signature_b64) % 4))
+        if not hmac.compare_digest(expected, received):
+            return False
+        return int(expires_at) > time.time()
+    except Exception:
+        return False
 
 PRESET_NAMES = {
     "telegram": "История Telegram",
@@ -268,6 +326,42 @@ def read_logs(lines=200, errors_only=False, source="all"):
         return {"lines": [], "file": LOG_FILE, "error": str(exc)}
 
 
+def load_cdn_domain_list():
+    try:
+        with open("/var/lib/tproxy-cdn-bridge/settings.json", encoding="utf-8") as stream:
+            data = json.load(stream)
+        return [str(item).strip().lower() for item in (data.get("cdn_domains") or []) if str(item).strip()]
+    except Exception:
+        return []
+
+
+def profile_host_choices():
+    default_host = (PUBLIC_HOSTNAME or "").strip().lower()
+    result = []
+    if default_host:
+        result.append({"host": default_host, "kind": "direct", "label": "Обычный (напрямую)"})
+    for domain in load_cdn_domain_list():
+        if domain and domain != default_host:
+            result.append({"host": domain, "kind": "cdn", "label": "CDN"})
+    return result
+
+
+def normalize_public_host(value, strict=True):
+    public_host = str(value or "").strip().lower()
+    if not public_host:
+        return ""
+    if not re.match(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z0-9.-]+$", public_host):
+        raise ValueError(f"Некорректный домен профиля: {public_host}")
+    if not strict:
+        return public_host
+    allowed = {item["host"] for item in profile_host_choices()}
+    if allowed and public_host not in allowed:
+        raise ValueError(
+            f"Домен {public_host} недоступен. Выберите один из: " + ", ".join(sorted(allowed))
+        )
+    return public_host
+
+
 def load_profiles_data():
     try:
         if not os.path.exists(PROFILES):
@@ -282,12 +376,23 @@ def load_profiles_data():
 def save_profiles_data(profiles_list):
     if not isinstance(profiles_list, list):
         raise ValueError("Профили должны быть списком")
+    existing_hosts = {}
+    try:
+        with open(PROFILES, encoding="utf-8") as stream:
+            for item in (json.load(stream).get("profiles") or []):
+                existing_hosts[str(item.get("name", ""))] = str(item.get("public_host", "")).strip().lower()
+    except Exception:
+        existing_hosts = {}
     names = set()
     validated = []
     for p in profiles_list:
         name = str(p.get("name", "")).strip()
         secret = str(p.get("secret", "")).strip().lower()
         backend = str(p.get("backend", "127.0.0.1:9067")).strip()
+        if "public_host" in p:
+            public_host = normalize_public_host(p.get("public_host", ""))
+        else:
+            public_host = normalize_public_host(existing_hosts.get(name, ""), strict=False)
         carrier = str(p.get("carrier_mode", "https")).strip()
 
         if not name:
@@ -317,6 +422,8 @@ def save_profiles_data(profiles_list):
             "backend": backend or "127.0.0.1:9067",
             "carrier_mode": carrier
         }
+        if public_host:
+            item["public_host"] = public_host
 
         # 0 означает "без лимита" - в таком случае блок limits для max_sessions не создается
         if max_sessions > 0 or max_streams > 0:
@@ -336,10 +443,10 @@ def save_profiles_data(profiles_list):
     os.replace(temp_file, PROFILES)
     
     run("/usr/bin/install", "-o", "tproxy", "-g", "tproxy", "-m", "0400", PROFILES, "/run/tproxy-server/profiles.json")
-    run("systemctl", "restart", "tproxy-server.service", "mtproxy.service")
+    run("systemctl", "--no-block", "restart", "tproxy-server.service", "mtproxy.service")
     _, mx_code = run("systemctl", "is-active", "mtproxy-xray.service")
     if mx_code == 0:
-        run("systemctl", "restart", "mtproxy-xray.service")
+        run("systemctl", "--no-block", "restart", "mtproxy-xray.service")
     return validated
 
 
@@ -511,7 +618,7 @@ def set_promo_tag(tag):
     _, mx_code = run("systemctl", "is-active", "mtproxy-xray.service")
     if mx_code == 0:
         ensure_xray_services()
-        run("systemctl", "restart", "mtproxy-xray.service")
+        run("systemctl", "--no-block", "restart", "mtproxy-xray.service")
     return tag
 
 
@@ -522,6 +629,143 @@ def load_remote_ad_tunnel():
         "remote_addr": str(d.get("remote_addr", "")).strip(),
         "local_port": REMOTE_AD_TUNNEL_PORT
     }
+
+
+def load_ad_redirects():
+    if os.path.exists(AD_REDIRECTS_FILE):
+        try:
+            with open(AD_REDIRECTS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("items"), list):
+                return data
+        except Exception:
+            pass
+    return {"active_id": "", "items": []}
+
+
+def save_ad_redirects(store):
+    os.makedirs(os.path.dirname(AD_REDIRECTS_FILE), exist_ok=True)
+    with open(AD_REDIRECTS_FILE, "w", encoding="utf-8") as f:
+        json.dump(store, f, ensure_ascii=False, indent=2)
+    return store
+
+
+def ssh_exec_with_password(host, ssh_port, ssh_user, ssh_password, remote_cmd, timeout_sec=120):
+    """Execute a bash command on a remote VPS via SSH using password auth (paramiko / sshpass / pty)."""
+    host = str(host or "").strip()
+    ssh_user = str(ssh_user or "root").strip()
+    ssh_port = int(ssh_port or 22)
+    if not host or not ssh_password:
+        raise ValueError("Укажите IP/домен и пароль SSH")
+
+    # 1. Try paramiko if installed
+    try:
+        import paramiko
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        client.connect(hostname=host, port=ssh_port, username=ssh_user, password=ssh_password, timeout=12, look_for_keys=False, allow_agent=False)
+        stdin, stdout, stderr = client.exec_command(remote_cmd, timeout=timeout_sec)
+        out = stdout.read().decode("utf-8", "replace")
+        err = stderr.read().decode("utf-8", "replace")
+        rc = stdout.channel.recv_exit_status()
+        client.close()
+        return (out + "\n" + err).strip(), rc
+    except ImportError:
+        pass
+    except Exception as exc:
+        return str(exc), 1
+
+    # 2. Try sshpass if installed
+    if shutil.which("sshpass"):
+        cmd = [
+            "sshpass", "-p", ssh_password,
+            "ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ConnectTimeout=10", "-o", "PubkeyAuthentication=no",
+            "-p", str(ssh_port), f"{ssh_user}@{host}", remote_cmd
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
+        return (res.stdout + "\n" + res.stderr).strip(), res.returncode
+
+    # 3. Pure-Python PTY fallback for OpenSSH client on Linux
+    if os.name == "nt":
+        raise ValueError("SSH-деплой доступен только на Linux-сервере")
+    import pty
+    import select as _select
+    master_fd, slave_fd = pty.openpty()
+    ssh_cmd = [
+        "ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "ConnectTimeout=10", "-o", "PubkeyAuthentication=no",
+        "-o", "PreferredAuthentications=password,keyboard-interactive",
+        "-p", str(ssh_port), f"{ssh_user}@{host}", remote_cmd
+    ]
+    proc = subprocess.Popen(ssh_cmd, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, close_fds=True)
+    os.close(slave_fd)
+    out_chunks = []
+    sent_pw = False
+    deadline = time.time() + timeout_sec
+    try:
+        while time.time() < deadline:
+            rlist, _, _ = _select.select([master_fd], [], [], 0.5)
+            if master_fd in rlist:
+                try:
+                    data = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                txt = data.decode("utf-8", "replace")
+                out_chunks.append(txt)
+                low = txt.lower()
+                if not sent_pw and ("password:" in low or "пароль:" in low):
+                    os.write(master_fd, (ssh_password + "\n").encode("utf-8"))
+                    sent_pw = True
+            elif proc.poll() is not None:
+                break
+        rc = proc.wait(timeout=5) if proc.poll() is None else proc.returncode
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = 124
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+    combined = "".join(out_chunks)
+    # Strip password prompt echo
+    cleaned_lines = [ln for ln in combined.splitlines() if "password:" not in ln.lower() and "permanently added" not in ln.lower()]
+    return "\n".join(cleaned_lines).strip(), rc
+
+
+def activate_remote_ad_redirect(remote_addr, apply_to_profiles=True):
+    remote_addr = str(remote_addr or "").strip()
+    if ":" not in remote_addr:
+        remote_addr = f"{remote_addr}:9067"
+    rh, rp_str = remote_addr.rsplit(":", 1)
+    rp = int(rp_str)
+    if not rh or rp <= 0 or rp > 65535:
+        raise ValueError("Укажите корректный адрес IP:PORT (например 185.10.20.30:9067)")
+
+    save_json_dict(REMOTE_AD_MTPROXY_FILE, {"enabled": True, "remote_addr": remote_addr})
+    store = load_xray_store()
+    active = next((x for x in store.get("items", []) if x["id"] == store.get("active_id")), None)
+    if active and find_xray_bin():
+        write_xray_config(active["outbound"])
+        ensure_xray_services()
+        run("systemctl", "enable", "--now", "tproxy-xray.service")
+        run("systemctl", "restart", "tproxy-xray.service")
+    elif find_xray_bin():
+        # Create direct freedom outbound if no Xray outbound is configured yet
+        write_xray_config({"protocol": "freedom", "tag": "proxy-out"})
+        ensure_xray_services()
+        run("systemctl", "enable", "--now", "tproxy-xray.service")
+        run("systemctl", "restart", "tproxy-xray.service")
+
+    if apply_to_profiles:
+        profiles = load_profiles_data()
+        for p in profiles:
+            p["backend"] = REMOTE_AD_BACKEND
+        save_profiles_data(profiles)
+    return remote_addr
 
 
 def build_remote_mtproxy_install_cmd(tag="", profiles=None):
@@ -1103,11 +1347,17 @@ def query_cdn_bridge(endpoint="/stats", method="GET", payload=None):
         return False, {"ok": False, "error": str(exc)}
 
 
-def get_cdn_full_status():
+DEVICE_PERIODS = ("1h", "6h", "24h", "7d", "30d")
+
+
+def get_cdn_full_status(period="24h"):
+    period = str(period or "24h").strip().lower()
+    if period not in DEVICE_PERIODS:
+        period = "24h"
     installed = os.path.isfile(os.path.join(CDN_BRIDGE_DIR, "cdn_bridge.py")) or os.path.isfile("/etc/systemd/system/tproxy-cdn-bridge.service")
     svc_out, svc_code = run("systemctl", "is-active", "tproxy-cdn-bridge.service") if os.name != "nt" else ("inactive", 1)
     nginx_on = is_nginx_cdn_enabled() if os.name != "nt" else False
-    api_ok, stats = query_cdn_bridge("/stats")
+    api_ok, stats = query_cdn_bridge("/stats?period=" + quote(period, safe=""))
     if api_ok:
         installed = True
         svc_code = 0
@@ -1436,16 +1686,19 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.get_raw_body().decode("utf-8"))
 
     def session(self):
+        token = str(self.headers.get("X-Admin-Token", "") or "").strip()
+        if token and session_token_valid(token):
+            return token
         cookie = SimpleCookie(self.headers.get("Cookie", ""))
         item = cookie.get("tproxy_admin")
-        if not item:
-            return None
-        token = item.value
-        created = SESSIONS.get(token)
-        if not created or time.time() - created > 7 * 24 * 3600:
-            SESSIONS.pop(token, None)
-            return None
-        return token
+        if item and session_token_valid(item.value):
+            return item.value
+        legacy = item.value if item else ""
+        created = SESSIONS.get(legacy)
+        if created and time.time() - created <= 7 * 24 * 3600:
+            return legacy
+        SESSIONS.pop(legacy, None)
+        return None
 
     def authorized(self):
         return self.session() is not None
@@ -1484,17 +1737,28 @@ class Handler(BaseHTTPRequestHandler):
             mtproxy, m_code = run("systemctl", "is-active", "mtproxy.service")
             warp, _ = run("warp-cli", "status")
             cdn_ok, cdn_stats = query_cdn_bridge("/stats")
+            with TELEM_LOCK:
+                last_pt = TELEM_FAST[-1] if TELEM_FAST else {}
+            ram_tot_gb = round(_TELEM_STATE["ram_total_bytes"] / (1024 ** 3), 2) if _TELEM_STATE["ram_total_bytes"] else 0
+            ram_used_gb = round(_TELEM_STATE["ram_used_bytes"] / (1024 ** 3), 2) if _TELEM_STATE["ram_used_bytes"] else 0
             self.send_json(200, {
                 "ok": (r_code == 0 and a_code == 0 and m_code == 0),
                 "relay": relay or "unknown",
                 "admin": admin or "unknown",
                 "mtproxy": mtproxy or "unknown",
                 "warp": is_warp_connected(warp),
+                "cpu_pct": float(last_pt.get("cpu", 0.0)),
+                "ram_pct": float(last_pt.get("ram", 0.0)),
+                "ram_used_gb": ram_used_gb,
+                "ram_total_gb": ram_tot_gb,
+                "cores": os.cpu_count() or 1,
+                "load_1m": float(last_pt.get("l1", 0.0)),
                 "cdn_active": cdn_ok,
                 "cdn_nginx": is_nginx_cdn_enabled() if os.name != "nt" else False,
                 "cdn_online_devices": int(cdn_stats.get("online_devices", 0)) if cdn_ok else 0,
                 "cdn_online_ips": int(cdn_stats.get("online_ips", 0)) if cdn_ok else 0,
                 "cdn_online_cdn": int(cdn_stats.get("online_cdn", 0)) if cdn_ok else 0,
+                "cdn_online_direct": int(cdn_stats.get("online_direct", 0)) if cdn_ok else 0,
                 "cdn_bytes_down": int(cdn_stats.get("total_bytes_down", 0)) if cdn_ok else 0,
                 "cdn_bytes_up": int(cdn_stats.get("total_bytes_up", 0)) if cdn_ok else 0,
                 "cdn_today_bytes": int(cdn_stats.get("today_bytes", 0)) if cdn_ok else 0,
@@ -1504,7 +1768,9 @@ class Handler(BaseHTTPRequestHandler):
                 "time": int(time.time())
             })
         elif path == "/api/cdn":
-            self.send_json(200, get_cdn_full_status())
+            query = parse_qs(url.query)
+            period = (query.get("period") or ["24h"])[0]
+            self.send_json(200, get_cdn_full_status(period))
         elif path == "/api/telemetry":
             query = parse_qs(url.query)
             rng = query.get("range", ["15m"])[0]
@@ -1526,9 +1792,11 @@ class Handler(BaseHTTPRequestHandler):
             tag = get_promo_tag()
             profs = load_profiles_data()
             remote_ad = load_remote_ad_tunnel()
+            redirects = load_ad_redirects()
             self.send_json(200, {
                 "tag": tag,
                 "remote_tunnel": remote_ad,
+                "redirects": redirects,
                 "install_cmd": build_remote_mtproxy_install_cmd(tag=tag, profiles=profs)
             })
         elif path == "/api/basepath":
@@ -1564,6 +1832,7 @@ class Handler(BaseHTTPRequestHandler):
             if cdn_ok and isinstance(cdn_stats, dict):
                 cdn_domains = cdn_stats.get("settings", {}).get("cdn_domains", []) or []
             cdn_host = str(cdn_domains[0]).strip() if cdn_domains else ""
+            host_choices = profile_host_choices()
 
             enriched = []
             for p in profiles:
@@ -1573,7 +1842,8 @@ class Handler(BaseHTTPRequestHandler):
                 custom_path = str(paths_map.get(name, "")).strip("/")
                 pq = quotas_map.get(name) if isinstance(quotas_map.get(name), dict) else {}
                 eff_bp = custom_path or bp
-                srv = f"{host}/{eff_bp}" if eff_bp else host
+                profile_host = str(p.get("public_host", "")).strip().lower() or host
+                srv = f"{profile_host}/{eff_bp}" if eff_bp else profile_host
                 srv_enc = quote(srv, safe="")
                 srv_cdn_enc = ""
                 if cdn_host:
@@ -1606,6 +1876,8 @@ class Handler(BaseHTTPRequestHandler):
                     "name": name,
                     "secret": sec,
                     "carrier_mode": p.get("carrier_mode", "https"),
+                    "public_host": p.get("public_host", ""),
+                    "effective_host": profile_host,
                     "backend": backend_val,
                     "route_type": route_type,
                     "custom_path": custom_path,
@@ -1633,6 +1905,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {
                 "profiles": enriched,
                 "hostname": host,
+                "default_host": host,
+                "hosts": host_choices,
                 "base_path": bp,
                 "total_sessions_live": total_live,
                 "cdn_active": cdn_ok
@@ -1718,10 +1992,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not hmac.compare_digest(user, USERNAME) or not password_ok(pwd):
                     self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "Неверный логин или пароль"})
                     return
-                token = secrets.token_urlsafe(32)
-                SESSIONS[token] = time.time()
+                token = make_session_token()
+                secure = "https" in str(self.headers.get("X-Forwarded-Proto", "")).lower()
+                cookie = (
+                    "tproxy_admin=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d"
+                    % (token, SESSION_TTL)
+                )
+                if secure:
+                    cookie += "; Secure"
                 self.send_json(200, {"ok": True, "token": token, "admin_path": ADMIN_PATH}, {
-                    "Set-Cookie": f"tproxy_admin={token}; Path=/; HttpOnly; SameSite=Lax"
+                    "Set-Cookie": cookie
                 })
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
@@ -1735,7 +2015,9 @@ class Handler(BaseHTTPRequestHandler):
             token = self.session()
             if token:
                 SESSIONS.pop(token, None)
-            self.send_json(200, {"ok": True}, {"Set-Cookie": "tproxy_admin=; Path=/; Max-Age=0"})
+            self.send_json(200, {"ok": True}, {
+                "Set-Cookie": "tproxy_admin=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+            })
         elif path == "/api/promo":
             try:
                 data = self.body_json()
@@ -1807,6 +2089,156 @@ class Handler(BaseHTTPRequestHandler):
                     if changed:
                         save_profiles_data(profiles)
                 self.send_json(200, {"ok": True, "remote_tunnel": load_remote_ad_tunnel()})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/promo/ssh_deploy":
+            try:
+                data = self.body_json()
+                name = str(data.get("name", "")).strip()
+                host = str(data.get("host", "")).strip()
+                ssh_port = int(data.get("ssh_port", 22) or 22)
+                ssh_user = str(data.get("ssh_user", "root")).strip() or "root"
+                ssh_password = str(data.get("ssh_password", ""))
+                mtproxy_port = int(data.get("mtproxy_port", 9067) or 9067)
+                tag = str(data.get("tag", "") or get_promo_tag()).strip().lower()
+                apply_all = bool(data.get("apply_to_profiles", True))
+
+                if not host:
+                    raise ValueError("Укажите IP или домен удалённого сервера")
+                if not ssh_password:
+                    raise ValueError("Укажите SSH пароль")
+                if tag and not re.match(r"^[0-9a-f]{32}$", tag):
+                    raise ValueError("Тег @MTProxybot должен состоять из 32 hex-символов")
+
+                if tag and tag != get_promo_tag():
+                    set_promo_tag(tag)
+
+                profs = load_profiles_data()
+                raw_secs = []
+                for p in profs:
+                    sec = str(p.get("secret", "")).strip().lower()
+                    if sec.startswith("dd") and len(sec) == 34:
+                        sec = sec[2:]
+                    if len(sec) == 32 and sec not in raw_secs:
+                        raw_secs.append(sec)
+                sec_env = ",".join(raw_secs) if raw_secs else secrets.token_hex(16)
+                tag_arg = f"-e TAG={tag}" if tag else ""
+
+                remote_script = (
+                    "set -e; "
+                    "if ! command -v docker >/dev/null 2>&1; then "
+                    "  (curl -fsSL https://get.docker.com | sh) >/dev/null 2>&1 || "
+                    "  (apt-get update -qq && apt-get install -y -qq docker.io >/dev/null 2>&1); "
+                    "  systemctl enable --now docker >/dev/null 2>&1 || true; "
+                    "fi; "
+                    f"docker rm -f mtproxy-ad >/dev/null 2>&1 || true; "
+                    f"docker run -d --name mtproxy-ad --restart always -p {mtproxy_port}:443 "
+                    f"-e SECRET='{sec_env}' {tag_arg} telegrammessenger/proxy:latest; "
+                    "sleep 2; "
+                    "docker ps --filter name=mtproxy-ad --format '{{.Status}}'"
+                )
+
+                out, code = ssh_exec_with_password(host, ssh_port, ssh_user, ssh_password, remote_script, timeout_sec=140)
+                if code != 0:
+                    raise ValueError(f"Ошибка SSH/установки ({code}): {out[-400:]}")
+
+                remote_addr = f"{host}:{mtproxy_port}"
+                activate_remote_ad_redirect(remote_addr, apply_to_profiles=apply_all)
+
+                store = load_ad_redirects()
+                item_id = secrets.token_hex(6)
+                entry = {
+                    "id": item_id,
+                    "name": name or f"Promo-{host}",
+                    "host": host,
+                    "mtproxy_port": mtproxy_port,
+                    "ssh_user": ssh_user,
+                    "ssh_port": ssh_port,
+                    "tag": tag,
+                    "remote_addr": remote_addr,
+                    "status": out.splitlines()[-1] if out else "Up",
+                    "updated_at": int(time.time())
+                }
+                existing = next((x for x in store["items"] if x.get("remote_addr") == remote_addr), None)
+                if existing:
+                    entry["id"] = existing["id"]
+                    existing.update(entry)
+                else:
+                    store["items"].append(entry)
+                store["active_id"] = entry["id"]
+                save_ad_redirects(store)
+
+                self.send_json(200, {
+                    "ok": True,
+                    "item": entry,
+                    "redirects": store,
+                    "remote_tunnel": load_remote_ad_tunnel(),
+                    "logs": out
+                })
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/promo/redirect_save":
+            try:
+                data = self.body_json()
+                name = str(data.get("name", "")).strip()
+                remote_addr = str(data.get("remote_addr", "")).strip()
+                tag = str(data.get("tag", "") or get_promo_tag()).strip().lower()
+                activate = bool(data.get("activate", True))
+                apply_all = bool(data.get("apply_to_profiles", True))
+                if ":" not in remote_addr:
+                    remote_addr = f"{remote_addr}:9067"
+                rh, rp_str = remote_addr.rsplit(":", 1)
+                rp = int(rp_str)
+                if not rh or rp <= 0 or rp > 65535:
+                    raise ValueError("Укажите корректный адрес IP:PORT")
+                store = load_ad_redirects()
+                item_id = str(data.get("id", "")).strip() or secrets.token_hex(6)
+                entry = {
+                    "id": item_id,
+                    "name": name or f"Promo-{rh}",
+                    "host": rh,
+                    "mtproxy_port": rp,
+                    "tag": tag,
+                    "remote_addr": remote_addr,
+                    "status": "Manual",
+                    "updated_at": int(time.time())
+                }
+                existing = next((x for x in store["items"] if x["id"] == item_id), None)
+                if existing:
+                    existing.update(entry)
+                else:
+                    store["items"].append(entry)
+                if activate:
+                    store["active_id"] = item_id
+                    activate_remote_ad_redirect(remote_addr, apply_to_profiles=apply_all)
+                save_ad_redirects(store)
+                self.send_json(200, {"ok": True, "redirects": store, "remote_tunnel": load_remote_ad_tunnel()})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/promo/redirect_activate":
+            try:
+                data = self.body_json()
+                item_id = str(data.get("id", "")).strip()
+                apply_all = bool(data.get("apply_to_profiles", True))
+                store = load_ad_redirects()
+                item = next((x for x in store["items"] if x["id"] == item_id), None)
+                if not item:
+                    raise ValueError("Конфиг перенаправления не найден")
+                store["active_id"] = item_id
+                save_ad_redirects(store)
+                activate_remote_ad_redirect(item["remote_addr"], apply_to_profiles=apply_all)
+                self.send_json(200, {"ok": True, "redirects": store, "remote_tunnel": load_remote_ad_tunnel()})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/promo/redirect_delete":
+            try:
+                item_id = str(self.body_json().get("id", "")).strip()
+                store = load_ad_redirects()
+                store["items"] = [x for x in store["items"] if x["id"] != item_id]
+                if store.get("active_id") == item_id:
+                    store["active_id"] = ""
+                save_ad_redirects(store)
+                self.send_json(200, {"ok": True, "redirects": store})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
         elif path == "/api/cdn/settings":
@@ -1967,6 +2399,7 @@ class Handler(BaseHTTPRequestHandler):
                 carrier = str(data.get("carrier_mode", "https")).strip()
                 secret = str(data.get("secret", "")).strip().lower()
                 backend = str(data.get("backend", "127.0.0.1:9067")).strip()
+                public_host = normalize_public_host(data.get("public_host", ""))
                 max_sessions = int(data.get("max_sessions", 0))
 
                 if max_sessions < 0 or max_sessions > 256:
@@ -1982,6 +2415,7 @@ class Handler(BaseHTTPRequestHandler):
                     "carrier_mode": carrier,
                     "backend": backend or "127.0.0.1:9067"
                 }
+                item["public_host"] = public_host
                 if max_sessions > 0:
                     item["limits"] = {"max_sessions": max_sessions}
 
@@ -2018,6 +2452,8 @@ class Handler(BaseHTTPRequestHandler):
                 carrier = str(data.get("carrier_mode", "https")).strip()
                 secret = str(data.get("secret", "")).strip().lower()
                 backend = str(data.get("backend", "127.0.0.1:9067")).strip()
+                host_supplied = "public_host" in data
+                public_host = normalize_public_host(data.get("public_host", ""))
                 max_sessions = int(data.get("max_sessions", 0))
 
                 if max_sessions < 0 or max_sessions > 256:
@@ -2035,6 +2471,10 @@ class Handler(BaseHTTPRequestHandler):
                             "carrier_mode": carrier,
                             "backend": backend or "127.0.0.1:9067"
                         }
+                        if host_supplied:
+                            item["public_host"] = public_host
+                        elif p.get("public_host"):
+                            item["public_host"] = str(p.get("public_host", "")).strip().lower()
                         if max_sessions > 0:
                             item["limits"] = {"max_sessions": max_sessions}
                         updated.append(item)
@@ -2266,7 +2706,7 @@ class Handler(BaseHTTPRequestHandler):
                     run("systemctl", "enable", "--now", "tproxy-xray.service")
                     run("systemctl", "restart", "tproxy-xray.service")
                     run("systemctl", "enable", "--now", "mtproxy-xray.service")
-                    run("systemctl", "restart", "mtproxy-xray.service")
+                    run("systemctl", "--no-block", "restart", "mtproxy-xray.service")
                 self.send_json(200, {"ok": True, "profiles": saved})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
@@ -2555,7 +2995,7 @@ if __name__ == "__main__":
     telem_thr = threading.Thread(target=telemetry_sampler_worker, daemon=True)
     telem_thr.start()
 
-    server = ThreadingHTTPServer(("127.0.0.1", ADMIN_PORT), Handler)
+    server = QuietThreadingHTTPServer(("127.0.0.1", ADMIN_PORT), Handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

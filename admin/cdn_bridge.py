@@ -18,12 +18,23 @@ import re
 import select
 import socket
 import struct
+import sys
 import threading
 import time
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
+
+
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that ignores client disconnects instead of spamming tracebacks."""
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError, socket.timeout)):
+            return
+        super().handle_error(request, client_address)
 
 LISTEN_HOST = os.environ.get("BRIDGE_LISTEN_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("BRIDGE_LISTEN_PORT", "8089"))
@@ -42,6 +53,11 @@ DATA_DIR = os.environ.get(
 )
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 STATS_FILE = os.path.join(DATA_DIR, "stats.json")
+DEVICE_HISTORY_FILE = os.path.join(DATA_DIR, "device_history.json")
+DEVICE_HISTORY_KEEP_SEC = 32 * 86400
+DEVICE_PERIOD_SPANS = {
+    "1h": 3600, "6h": 6 * 3600, "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400
+}
 
 STARTED_AT = time.time()
 CHUNK_LOCK = threading.Lock()
@@ -62,6 +78,11 @@ TOKEN_TO_CLIENT = {}    # bearer_token -> {"key": str, "profile": str, "ts": flo
 RECENT_BOOTSTRAP = {}   # (ip, ua_hash) -> {"profile": str, "host": str, "via_cdn": bool, "ts": float}
 
 VALID_PERIODS = ("daily", "monthly", "total", "unlimited")
+
+DEVICE_HISTORY = {"version": 1, "buckets": {}}  # hour_ts -> {client_key: [down, up]}
+DEVICE_BASELINE = {}                            # client_key -> (pack_down, pack_up)
+DEVICE_HISTORY_DIRTY = False
+DEVICE_HISTORY_LAST_SAVE = 0.0
 
 DEFAULT_SETTINGS = {
     "max_chunk": 3800,                 # Safe for strict 4KB URI limits on Yandex Cloud CDN & Nginx
@@ -356,6 +377,8 @@ def stats_autosave_worker():
     while True:
         time.sleep(12)
         save_stats_now(force=False)
+        snapshot_device_history()
+        save_device_history(force=False)
         _cleanup_ws_tunnels()
         now = time.time()
         with STATS_LOCK:
@@ -402,6 +425,43 @@ def detect_upstream_from_config():
         except ValueError:
             pass
     return u_host, u_port, pub_host
+
+
+def allowed_upstream_hosts(cfg, profiles):
+    hosts = []
+
+    def add(value):
+        host = str(value or "").strip().lower().split(":", 1)[0]
+        if host and host not in hosts:
+            hosts.append(host)
+
+    add(PUBLIC_HOST)
+    add(cfg.get("public_hostname", ""))
+    for prof in profiles:
+        add(prof.get("public_host"))
+    for domain in (SETTINGS.get("cdn_domains") or []):
+        add(domain)
+    return hosts
+
+
+def resolve_upstream_host(client_host=""):
+    """Pick the Host header to send to tproxy-server.
+
+    A profile may be bound to a CDN domain or to the plain domain, so the
+    client's own Host must be forwarded instead of being rewritten to a single
+    global hostname. Unknown hosts fall back to the configured public host so
+    edge-node Host headers never break normal traffic.
+    """
+    cfg, profiles, _, _ = _load_tproxy_metadata()
+    candidate = str(client_host or "").split(":", 1)[0].strip().lower()
+    hosts = allowed_upstream_hosts(cfg, profiles)
+    if candidate and candidate in hosts:
+        return candidate
+    for fallback in (PUBLIC_HOST, cfg.get("public_hostname", "")):
+        host = str(fallback or "").strip().lower().split(":", 1)[0]
+        if host:
+            return host
+    return candidate
 
 
 def b64u_encode(raw_bytes):
@@ -1006,7 +1066,7 @@ def open_ws_get_tunnel(clean_path, req_headers, client_key, real_ip, edge_ip, tr
 
     lines = [
         f"GET {clean_path} HTTP/1.1",
-        f"Host: {pub_host or req_headers.get('Host', f'{u_host}:{u_port}')}",
+        f"Host: {resolve_upstream_host(req_headers.get('Host', '')) or f'{u_host}:{u_port}'}",
         "Upgrade: websocket",
         "Connection: Upgrade",
         "Sec-WebSocket-Version: 13",
@@ -1488,7 +1548,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             ):
                 continue
             fwd_headers[k] = v
-        fwd_headers["Host"] = pub_host or headers.get("Host", f"{u_host}:{u_port}")
+        fwd_headers["Host"] = resolve_upstream_host(headers.get("Host", "")) or f"{u_host}:{u_port}"
         fwd_headers["Connection"] = "keep-alive"
         if body is not None:
             fwd_headers["Content-Length"] = str(len(body))
@@ -1679,7 +1739,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 if k.lower() in skip_hdrs:
                     continue
                 req_lines.append(f"{k}: {v}")
-            req_lines.append(f"Host: {pub_host or self.headers.get('Host', f'{u_host}:{u_port}')}")
+            req_lines.append(f"Host: {resolve_upstream_host(self.headers.get('Host', '')) or f'{u_host}:{u_port}'}")
             req_lines.append("\r\n")
             upstream_sock.sendall("\r\n".join(req_lines).encode("utf-8"))
 
@@ -1955,7 +2015,95 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-def build_stats_snapshot():
+def load_device_history():
+    global DEVICE_HISTORY
+    ensure_data_dir()
+    if not os.path.exists(DEVICE_HISTORY_FILE):
+        return
+    try:
+        with open(DEVICE_HISTORY_FILE, "r", encoding="utf-8") as stream:
+            raw = json.load(stream)
+        buckets = raw.get("buckets")
+        if isinstance(buckets, dict):
+            DEVICE_HISTORY = {"version": 1, "buckets": buckets}
+    except Exception:
+        DEVICE_HISTORY = {"version": 1, "buckets": {}}
+
+
+def _prune_device_history(now=None):
+    now = now or time.time()
+    cutoff = int(now - DEVICE_HISTORY_KEEP_SEC)
+    for hour_key in [k for k in DEVICE_HISTORY["buckets"] if int(k) < cutoff]:
+        DEVICE_HISTORY["buckets"].pop(hour_key, None)
+
+
+def save_device_history(force=False):
+    global DEVICE_HISTORY_DIRTY, DEVICE_HISTORY_LAST_SAVE
+    if not DEVICE_HISTORY_DIRTY and not force:
+        return
+    now = time.time()
+    if not force and (now - DEVICE_HISTORY_LAST_SAVE) < 55:
+        return
+    _prune_device_history(now)
+    tmp = DEVICE_HISTORY_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as stream:
+            json.dump(DEVICE_HISTORY, stream, ensure_ascii=False)
+        os.replace(tmp, DEVICE_HISTORY_FILE)
+        DEVICE_HISTORY_DIRTY = False
+        DEVICE_HISTORY_LAST_SAVE = now
+    except Exception:
+        pass
+
+
+def snapshot_device_history():
+    """Add per-device byte deltas into the current hourly bucket."""
+    global DEVICE_HISTORY_DIRTY
+    now = time.time()
+    hour_key = str(int(now // 3600) * 3600)
+    with STATS_LOCK:
+        items = [(k, int(v.get("pack_down", v.get("bytes_down", 0))),
+                  int(v.get("pack_up", v.get("bytes_up", 0)))) for k, v in CLIENT_STATS.items()]
+    changed = False
+    for key, total_down, total_up in items:
+        base = DEVICE_BASELINE.get(key)
+        if base is None:
+            DEVICE_BASELINE[key] = (total_down, total_up)
+            continue
+        delta_down = total_down - base[0]
+        delta_up = total_up - base[1]
+        DEVICE_BASELINE[key] = (total_down, total_up)
+        if delta_down < 0 or delta_up < 0 or (delta_down == 0 and delta_up == 0):
+            continue
+        bucket = DEVICE_HISTORY["buckets"].setdefault(hour_key, {})
+        cell = bucket.setdefault(key, [0, 0])
+        cell[0] += delta_down
+        cell[1] += delta_up
+        changed = True
+    if changed:
+        DEVICE_HISTORY_DIRTY = True
+
+
+def period_device_usage(period):
+    span = DEVICE_PERIOD_SPANS.get(str(period or "").strip().lower())
+    if not span:
+        return None
+    now = time.time()
+    cutoff = int((now - span) // 3600 * 3600)
+    result = {}
+    for hour_key, bucket in DEVICE_HISTORY["buckets"].items():
+        if int(hour_key) < cutoff or not isinstance(bucket, dict):
+            continue
+        for key, cell in bucket.items():
+            if not isinstance(cell, list) or len(cell) < 2:
+                continue
+            item = result.setdefault(key, [0, 0])
+            item[0] += int(cell[0] or 0)
+            item[1] += int(cell[1] or 0)
+    return result
+
+
+def build_stats_snapshot(period=""):
     now = time.time()
     cur_day, cur_month = current_day_and_month()
     ttl = int(SETTINGS.get("session_ttl_sec", 45))
@@ -1963,6 +2111,11 @@ def build_stats_snapshot():
     banned_keys_set = set(SETTINGS.get("banned_keys", ()))
     u_host, u_port, pub_host = detect_upstream_from_config()
     _, _, _, profile_quotas = _load_tproxy_metadata()
+
+    period_key = str(period or "").strip().lower()
+    period_usage = period_device_usage(period_key)
+    period_down = 0
+    period_up = 0
 
     clients_out = []
     online_devices = 0
@@ -2045,6 +2198,12 @@ def build_stats_snapshot():
         ua_str = rec.get("ua", "")
         dev_name = rec.get("device") or parse_device_ua(ua_str) or f"ID #{dev_id}"
 
+        p_down = p_up = 0
+        if period_usage is not None:
+            p_down, p_up = period_usage.get(ckey, (0, 0))
+            period_down += p_down
+            period_up += p_up
+
         clients_out.append({
             "key": ckey,
             "device_id": dev_id,
@@ -2071,6 +2230,9 @@ def build_stats_snapshot():
             "day_down": d_down,
             "day_up": d_up,
             "day_bytes": usage["day_used"],
+            "period_down": p_down,
+            "period_up": p_up,
+            "period_bytes": p_down + p_up,
             "month_bytes": usage["month_used"],
             "quota_bytes": qinfo["quota_bytes"],
             "quota_period": qinfo["quota_period"],
@@ -2115,6 +2277,10 @@ def build_stats_snapshot():
         "today_bytes_down": today_down,
         "today_bytes_up": today_up,
         "today_bytes": today_down + today_up,
+        "period": period_key,
+        "period_down": period_down,
+        "period_up": period_up,
+        "period_bytes": period_down + period_up,
         "camouflage_hits": cam_hits,
         "profile_traffic": profile_traffic,
         "profile_quotas": profile_quotas,
@@ -2173,9 +2339,12 @@ class AdminApiHandler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
     def do_GET(self):
-        p = urlparse(self.path).path.rstrip("/") or "/"
+        parsed = urlparse(self.path)
+        p = parsed.path.rstrip("/") or "/"
         if p in ("/", "/stats"):
-            self._send_json(200, build_stats_snapshot())
+            qs = parse_qs(parsed.query)
+            period = (qs.get("period") or [""])[0]
+            self._send_json(200, build_stats_snapshot(period=period))
         elif p == "/settings":
             self._send_json(200, {"ok": True, "settings": dict(SETTINGS)})
         else:
@@ -2303,6 +2472,9 @@ class AdminApiHandler(BaseHTTPRequestHandler):
                 period_only = bool(data.get("period_only", False))
                 with STATS_LOCK:
                     if data.get("all"):
+                        if not period_only:
+                            DEVICE_HISTORY["buckets"].clear()
+                            DEVICE_BASELINE.clear()
                         if remove_entry:
                             CLIENT_STATS.clear()
                         else:
@@ -2341,7 +2513,8 @@ class AdminApiHandler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     load_settings()
     load_stats()
-    atexit.register(lambda: save_stats_now(force=True))
+    load_device_history()
+    atexit.register(lambda: (save_stats_now(force=True), save_device_history(force=True)))
 
     saver = threading.Thread(target=stats_autosave_worker, daemon=True)
     saver.start()
@@ -2349,11 +2522,11 @@ if __name__ == "__main__":
     geo_thr = threading.Thread(target=geo_lookup_worker, daemon=True)
     geo_thr.start()
 
-    admin_srv = ThreadingHTTPServer((ADMIN_LISTEN_HOST, ADMIN_LISTEN_PORT), AdminApiHandler)
+    admin_srv = QuietThreadingHTTPServer((ADMIN_LISTEN_HOST, ADMIN_LISTEN_PORT), AdminApiHandler)
     admin_thr = threading.Thread(target=admin_srv.serve_forever, daemon=True)
     admin_thr.start()
 
-    server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), BridgeHandler)
+    server = QuietThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), BridgeHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
