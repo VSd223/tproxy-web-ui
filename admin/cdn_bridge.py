@@ -1034,9 +1034,11 @@ def apply_media_shaper(client_key, chunk_len):
         idle_gap = now - st["last_msg_t"]
         st["last_msg_t"] = now
 
-        # Reset interactive fast-lane after a short quiet pause (e.g. between chat messages)
+        # Reset interactive fast-lane and token debt after a short quiet pause (e.g. cancelled upload or between chat messages)
+        max_bucket = rate_bps * 1.5
         if idle_gap >= 0.15:
             st["burst_used"] = 0
+            st["tokens"] = max_bucket
 
         # Small interactive frames or fast-lane burst pass with ZERO delay
         if chunk_len <= 4096 or (st["burst_used"] + chunk_len <= fast_lane_bytes):
@@ -1044,15 +1046,14 @@ def apply_media_shaper(client_key, chunk_len):
             st["shaped"] = False
             return
 
-        # Bulk media transfer: refill token bucket and pace
+        # Bulk media transfer: refill token bucket and pace (cap sleep at 0.5s so cancelled uploads recover instantly)
         dt = max(0.0, now - st["last_t"])
         st["last_t"] = now
-        max_bucket = rate_bps * 1.5
         st["tokens"] = min(max_bucket, st["tokens"] + dt * rate_bps)
-        st["tokens"] -= chunk_len
+        st["tokens"] = max(-rate_bps * 0.5, st["tokens"] - chunk_len)
         st["shaped"] = True
         if st["tokens"] < 0:
-            sleep_sec = min(1.5, (-st["tokens"]) / rate_bps)
+            sleep_sec = min(0.5, (-st["tokens"]) / rate_bps)
 
     if sleep_sec > 0.002:
         time.sleep(sleep_sec)
@@ -1313,11 +1314,13 @@ def build_js_shim(profile_name="", nonce=""):
     try {
       var r = await origFetch(url, opts);
       if (r.status === 502 || r.status === 503 || r.status === 504) {
+        if (opts && opts.signal && opts.signal.aborted) return r;
         await new Promise(function(res){ setTimeout(res, 120); });
         return origFetch(url, opts);
       }
       return r;
     } catch (e) {
+      if ((e && e.name === "AbortError") || (opts && opts.signal && opts.signal.aborted)) throw e;
       await new Promise(function(res){ setTimeout(res, 120); });
       return origFetch(url, opts);
     }
@@ -1363,11 +1366,12 @@ def build_js_shim(profile_name="", nonce=""):
     return toB64u(new TextEncoder().encode(JSON.stringify(map)));
   }
 
-  async function sendChunkedGet(baseUrl, sep, baseParams, bytes, fwdHeaders, cred) {
+  async function sendChunkedGet(baseUrl, sep, baseParams, bytes, fwdHeaders, cred, sig) {
     var b64 = bytes.length ? toB64u(bytes) : "";
     var chunk = MAX_CHUNK;
     var finalResp = null;
     for (var attempt = 0; attempt < 5; attempt++) {
+      if (sig && sig.aborted) throw new DOMException("Aborted", "AbortError");
       var rnd = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
       var retrySmaller = false;
       if (b64.length <= chunk) {
@@ -1376,7 +1380,8 @@ def build_js_shim(profile_name="", nonce=""):
           method: "GET",
           credentials: cred || "same-origin",
           cache: "no-store",
-          headers: fwdHeaders
+          headers: fwdHeaders,
+          signal: sig
         });
         if ((finalResp.status === 414 || finalResp.status === 431) && chunk > 1500) {
           chunk = Math.max(1500, Math.floor(chunk / 2));
@@ -1394,7 +1399,7 @@ def build_js_shim(profile_name="", nonce=""):
       var nextIdx = 0;
       var sendFail = null;
       async function partWorker() {
-        while (!sendFail && !retrySmaller && nextIdx < nparts) {
+        while (!sendFail && !retrySmaller && !(sig && sig.aborted) && nextIdx < nparts) {
           var idx = nextIdx++;
           var cq = baseParams +
             "&_cid=" + encodeURIComponent(cid) +
@@ -1406,7 +1411,8 @@ def build_js_shim(profile_name="", nonce=""):
             method: "GET",
             credentials: cred || "same-origin",
             cache: "no-store",
-            headers: fwdHeaders
+            headers: fwdHeaders,
+            signal: sig
           });
           if (resp.status === 414 || resp.status === 431) { retrySmaller = true; return; }
           if (!resp.ok) { sendFail = resp; return; }
@@ -1450,7 +1456,8 @@ def build_js_shim(profile_name="", nonce=""):
     var bytes = await bodyToBytes(rawBody);
     var ct = fwdHeaders.get("content-type") || "";
     var baseP = "_m=" + encodeURIComponent(method) + hdsParam + (ct ? "&_ct=" + encodeURIComponent(ct) : "");
-    return sendChunkedGet(url, sep, baseP, bytes, fwdHeaders, (init && init.credentials));
+    var sig = (init && init.signal) || (typeof input === "object" && input.signal) || undefined;
+    return sendChunkedGet(url, sep, baseP, bytes, fwdHeaders, (init && init.credentials), sig);
   };
 
   // Hybrid WebSocket: always use the GET-polling tunnel for relay sockets. Telegram's
