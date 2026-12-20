@@ -54,6 +54,7 @@ XRAY_OUTBOUNDS_FILE = "/etc/tproxy-server/xray_outbounds.json"
 XRAY_ROUTING_FILE = "/etc/tproxy-server/xray_routing.json"
 PROFILE_PATHS_FILE = "/etc/tproxy-server/profile_paths.json"
 PROFILE_QUOTAS_FILE = "/etc/tproxy-server/profile_quotas.json"
+PROFILE_HOSTS_FILE = "/etc/tproxy-server/profile_hosts.json"
 REMOTE_AD_MTPROXY_FILE = "/etc/tproxy-server/remote_ad_mtproxy.json"
 AD_REDIRECTS_FILE = "/etc/tproxy-server/ad_redirects.json"
 PUBLIC_STATUS_FILE = "/etc/tproxy-server/public_status.json"
@@ -452,15 +453,19 @@ def secret_to_webproxy_b64u(hex_secret):
 def save_profiles_data(profiles_list):
     if not isinstance(profiles_list, list):
         raise ValueError("Профили должны быть списком")
-    existing_hosts = {}
+    existing_hosts = load_json_dict(PROFILE_HOSTS_FILE)
     try:
         with open(PROFILES, encoding="utf-8") as stream:
             for item in (json.load(stream).get("profiles") or []):
-                existing_hosts[str(item.get("name", ""))] = str(item.get("public_host", "")).strip().lower()
+                n_old = str(item.get("name", ""))
+                h_old = str(item.get("public_host", "")).strip().lower()
+                if n_old and h_old and n_old not in existing_hosts:
+                    existing_hosts[n_old] = h_old
     except Exception:
-        existing_hosts = {}
+        pass
     names = set()
     validated = []
+    hosts_to_save = {}
     for p in profiles_list:
         name = str(p.get("name", "")).strip()
         secret = normalize_profile_secret(p.get("secret", ""), name)
@@ -496,7 +501,7 @@ def save_profiles_data(profiles_list):
             "carrier_mode": carrier
         }
         if public_host:
-            item["public_host"] = public_host
+            hosts_to_save[name] = public_host
 
         # 0 означает "без лимита" - в таком случае блок limits для max_sessions не создается
         if max_sessions > 0 or max_streams > 0:
@@ -508,6 +513,7 @@ def save_profiles_data(profiles_list):
 
         validated.append(item)
 
+    save_json_dict(PROFILE_HOSTS_FILE, hosts_to_save)
     temp_file = PROFILES + ".tmp"
     with open(temp_file, "w", encoding="utf-8") as stream:
         json.dump({"profiles": validated}, stream, ensure_ascii=False, indent=2)
@@ -2126,6 +2132,7 @@ class Handler(BaseHTTPRequestHandler):
             bp = get_base_path()
             paths_map = load_json_dict(PROFILE_PATHS_FILE)
             quotas_map = load_json_dict(PROFILE_QUOTAS_FILE)
+            hosts_map = load_json_dict(PROFILE_HOSTS_FILE)
             metrics_data = read_metrics()
             prof_sessions = metrics_data.get("profile_sessions", {})
             total_live = int(metrics_data.get("values", {}).get("tproxy_sessions_live", 0))
@@ -2145,7 +2152,8 @@ class Handler(BaseHTTPRequestHandler):
                 custom_path = str(paths_map.get(name, "")).strip("/")
                 pq = quotas_map.get(name) if isinstance(quotas_map.get(name), dict) else {}
                 eff_bp = custom_path or bp
-                profile_host = str(p.get("public_host", "")).strip().lower() or host
+                p_public_host = str(hosts_map.get(name, "") or p.get("public_host", "")).strip().lower()
+                profile_host = p_public_host or host
                 srv = f"{profile_host}/{eff_bp}" if eff_bp else profile_host
                 srv_enc = quote(srv, safe="")
                 srv_cdn_enc = ""
@@ -2182,7 +2190,7 @@ class Handler(BaseHTTPRequestHandler):
                     "secret": sec,
                     "secret_b64u": sec_b64u,
                     "carrier_mode": p.get("carrier_mode", "https"),
-                    "public_host": p.get("public_host", ""),
+                    "public_host": p_public_host,
                     "effective_host": profile_host,
                     "backend": backend_val,
                     "route_type": route_type,
