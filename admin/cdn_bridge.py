@@ -91,6 +91,11 @@ DEFAULT_SETTINGS = {
     "default_quota_bytes": 0,          # 0 = unlimited
     "default_quota_period": "daily",   # daily | monthly | total | unlimited
     "ip_quota_gb": 0.0,
+    "cdn_only_quota": False,           # If True, enforce quota only on CDN-routed traffic
+    "media_shaper_enabled": False,     # Shape heavy media/large files (> threshold MB) without delaying text messages
+    "media_threshold_mb": 500,         # Threshold in MB before bulk media speed limit engages
+    "media_speed_limit_kbps": 1024,    # Speed limit in KB/s for heavy media once threshold exceeded
+    "media_fast_lane_kb": 128,         # Interactive burst allowance (KB) with 0 delay after idle gap
     "cdn_domains": [],                 # optional explicit CDN domains
     "banned_ips": [],
     "banned_keys": [],
@@ -150,6 +155,11 @@ def load_settings():
                 per = str(raw.get("default_quota_period", "daily")).strip().lower()
                 SETTINGS["default_quota_period"] = per if per in VALID_PERIODS else "daily"
                 SETTINGS["ip_quota_gb"] = round(SETTINGS["default_quota_bytes"] / (1024 ** 3), 4)
+                SETTINGS["cdn_only_quota"] = bool(raw.get("cdn_only_quota", False))
+                SETTINGS["media_shaper_enabled"] = bool(raw.get("media_shaper_enabled", False))
+                SETTINGS["media_threshold_mb"] = max(1, min(100000, int(raw.get("media_threshold_mb", 500) or 500)))
+                SETTINGS["media_speed_limit_kbps"] = max(32, min(100000, int(raw.get("media_speed_limit_kbps", 1024) or 1024)))
+                SETTINGS["media_fast_lane_kb"] = max(16, min(4096, int(raw.get("media_fast_lane_kb", 128) or 128)))
 
                 cdoms = raw.get("cdn_domains", [])
                 if isinstance(cdoms, list):
@@ -483,10 +493,8 @@ def match_bridge_profile(bridge_token, host_header, req_path):
     if len(profiles) == 1:
         return str(profiles[0].get("name", ""))
 
+    names = {str(p.get("name", "")) for p in profiles}
     clean_req_path = (req_path or "").strip("/")
-    for pname, cpath in custom_paths.items():
-        if clean_req_path and str(cpath or "").strip("/") == clean_req_path:
-            return str(pname)
 
     hosts = []
     pub_h = str(cfg.get("public_hostname", "")).strip().lower()
@@ -526,6 +534,9 @@ def match_bridge_profile(bridge_token, host_header, req_path):
                     calc = b64u_encode(hmac.new(kbytes, ctx, hashlib.sha256).digest())
                     if hmac.compare_digest(calc, bridge_token):
                         return pname
+    for pname, cpath in custom_paths.items():
+        if pname in names and clean_req_path and str(cpath or "").strip("/") == clean_req_path:
+            return pname
     return ""
 
 
@@ -773,7 +784,7 @@ def evaluate_client_quota(rec, profile_quotas=None, cur_day="", cur_month=""):
     }
 
 
-def check_client_access(real_ip, client_key=""):
+def check_client_access(real_ip, client_key="", via_cdn=None):
     if real_ip in SETTINGS.get("banned_ips", ()):
         return False, 403, "IP blocked by administrator"
     if client_key and client_key in SETTINGS.get("banned_keys", ()):
@@ -786,6 +797,10 @@ def check_client_access(real_ip, client_key=""):
         if client_key and client_key in CLIENT_STATS:
             rec_copy = dict(CLIENT_STATS[client_key])
     if rec_copy:
+        if SETTINGS.get("cdn_only_quota", False):
+            eff_cdn = bool(rec_copy.get("via_cdn", False)) if via_cdn is None else bool(via_cdn)
+            if not eff_cdn:
+                return True, 200, ""
         qinfo = evaluate_client_quota(rec_copy, profile_quotas=profile_quotas, cur_day=cur_day, cur_month=cur_month)
         if qinfo["quota_exceeded"]:
             return False, 429, "Traffic quota exceeded"
@@ -928,17 +943,113 @@ def finish_client_activity(client_key, bytes_up=0, bytes_down=0, bearer_token=""
         STATS_DIRTY = True
 
 
+def close_tunnels_for_client(client_key="", real_ip=""):
+    """Immediately terminate active WS-over-GET tunnels for an over-quota or banned client."""
+    to_close = []
+    with WS_LOCK:
+        for wid, tun in list(WS_TUNNELS.items()):
+            if (client_key and tun.get("client_key") == client_key) or (real_ip and tun.get("real_ip") == real_ip):
+                to_close.append(tun)
+    for tun in to_close:
+        try:
+            _close_ws_tunnel_obj(tun)
+        except Exception:
+            pass
+
+
+_SHAPER_LOCK = threading.Lock()
+_SHAPER_STATE = {}  # client_key -> {"tokens": float, "last_t": float, "burst_used": int, "shaped": bool, "last_msg_t": float}
+
+
+def apply_media_shaper(client_key, chunk_len):
+    """Interactive-first token bucket shaper.
+    Small packets (<= 4KB) and bursts after an idle gap (>= 150ms) pass with 0 delay so
+    regular Telegram messages/typing never lag. Continuous bulk transfers exceeding
+    `media_threshold_mb` are smoothly paced to `media_speed_limit_kbps` KB/s.
+    """
+    if not SETTINGS.get("media_shaper_enabled", False) or chunk_len <= 0 or not client_key:
+        return
+    thresh_bytes = max(1, int(SETTINGS.get("media_threshold_mb", 500))) * 1024 * 1024
+    rate_bps = max(32, int(SETTINGS.get("media_speed_limit_kbps", 1024))) * 1024.0
+    fast_lane_bytes = max(16, int(SETTINGS.get("media_fast_lane_kb", 128))) * 1024
+
+    # Check if this device has crossed the heavy-media threshold (daily or continuous)
+    with STATS_LOCK:
+        rec = CLIENT_STATS.get(client_key)
+        if not rec:
+            return
+        cur_day, cur_month = current_day_and_month()
+        usage = _get_period_usage(rec, cur_day, cur_month)
+        day_bytes = int(usage.get("day_used", 0))
+    if day_bytes < thresh_bytes:
+        return
+
+    now = time.monotonic()
+    sleep_sec = 0.0
+    with _SHAPER_LOCK:
+        st = _SHAPER_STATE.get(client_key)
+        if st is None:
+            st = {"tokens": rate_bps, "last_t": now, "burst_used": 0, "shaped": False, "last_msg_t": now}
+            _SHAPER_STATE[client_key] = st
+
+        idle_gap = now - st["last_msg_t"]
+        st["last_msg_t"] = now
+
+        # Reset interactive fast-lane after a short quiet pause (e.g. between chat messages)
+        if idle_gap >= 0.15:
+            st["burst_used"] = 0
+
+        # Small interactive frames or fast-lane burst pass with ZERO delay
+        if chunk_len <= 4096 or (st["burst_used"] + chunk_len <= fast_lane_bytes):
+            st["burst_used"] += chunk_len
+            st["shaped"] = False
+            return
+
+        # Bulk media transfer: refill token bucket and pace
+        dt = max(0.0, now - st["last_t"])
+        st["last_t"] = now
+        max_bucket = rate_bps * 1.5
+        st["tokens"] = min(max_bucket, st["tokens"] + dt * rate_bps)
+        st["tokens"] -= chunk_len
+        st["shaped"] = True
+        if st["tokens"] < 0:
+            sleep_sec = min(1.5, (-st["tokens"]) / rate_bps)
+
+    if sleep_sec > 0.002:
+        time.sleep(sleep_sec)
+
+
+def is_client_media_shaped(client_key):
+    if not SETTINGS.get("media_shaper_enabled", False) or not client_key:
+        return False
+    with _SHAPER_LOCK:
+        st = _SHAPER_STATE.get(client_key)
+        return bool(st and st.get("shaped"))
+
+
 def add_streaming_bytes(client_key, bytes_up=0, bytes_down=0):
     global STATS_DIRTY
     now = time.time()
     cur_day, cur_month = current_day_and_month()
+    rec_ip = ""
+    should_check = False
     with STATS_LOCK:
         rec = CLIENT_STATS.get(client_key)
         if not rec:
             return
         _add_bytes_locked(rec, bytes_up, bytes_down, cur_day, cur_month)
         rec["last_seen"] = now
+        rec_ip = rec.get("ip", "")
+        # Check quota on every ~64KB or when bytes are added
+        rec["_qchk_acc"] = int(rec.get("_qchk_acc", 0)) + int(bytes_up) + int(bytes_down)
+        if rec["_qchk_acc"] >= 65536:
+            rec["_qchk_acc"] = 0
+            should_check = True
         STATS_DIRTY = True
+    if should_check and rec_ip:
+        allowed, _, _ = check_client_access(rec_ip, client_key)
+        if not allowed:
+            close_tunnels_for_client(client_key=client_key, real_ip=rec_ip)
 
 
 def cleanup_chunks():
@@ -1018,6 +1129,7 @@ def _ws_reader_loop(tun):
                 break
             elif opcode in (0x1, 0x2):
                 if fin:
+                    apply_media_shaper(tun.get("client_key", ""), len(payload))
                     with tun["cond"]:
                         tun["queue"].append((opcode, payload))
                         tun["queued_bytes"] += len(payload)
@@ -1032,6 +1144,7 @@ def _ws_reader_loop(tun):
                     frag_data.clear()
                     op_done = frag_op
                     frag_op = 0
+                    apply_media_shaper(tun.get("client_key", ""), len(msg))
                     with tun["cond"]:
                         tun["queue"].append((op_done, msg))
                         tun["queued_bytes"] += len(msg)
@@ -1170,7 +1283,6 @@ def build_js_shim(profile_name="", nonce=""):
       return origFetch(url, opts);
     }
   }
-
   function toB64u(buf) {
     var bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
     var bin = "";
@@ -1238,25 +1350,35 @@ def build_js_shim(profile_name="", nonce=""):
       for (var off = 0; off < b64.length; off += chunk) {
         parts.push(b64.slice(off, off + chunk));
       }
-      for (var idx = 0; idx < parts.length; idx++) {
-        var cq = baseParams +
-          "&_cid=" + encodeURIComponent(cid) +
-          "&_idx=" + idx +
-          "&_tot=" + parts.length +
-          "&_d=" + encodeURIComponent(parts[idx]) +
-          "&_t=" + rnd + "_" + idx + metaSuffix();
-        finalResp = await fetchRetry(baseUrl + sep + cq, {
-          method: "GET",
-          credentials: cred || "same-origin",
-          cache: "no-store",
-          headers: fwdHeaders
-        });
-        if (finalResp.status === 414 || finalResp.status === 431) {
-          retrySmaller = true;
-          break;
+      var nparts = parts.length;
+      var conc = Math.min(4, nparts);
+      var nextIdx = 0;
+      var sendFail = null;
+      async function partWorker() {
+        while (!sendFail && !retrySmaller && nextIdx < nparts) {
+          var idx = nextIdx++;
+          var cq = baseParams +
+            "&_cid=" + encodeURIComponent(cid) +
+            "&_idx=" + idx +
+            "&_tot=" + nparts +
+            "&_d=" + encodeURIComponent(parts[idx]) +
+            "&_t=" + rnd + "_" + idx + metaSuffix();
+          var resp = await fetchRetry(baseUrl + sep + cq, {
+            method: "GET",
+            credentials: cred || "same-origin",
+            cache: "no-store",
+            headers: fwdHeaders
+          });
+          if (resp.status === 414 || resp.status === 431) { retrySmaller = true; return; }
+          if (!resp.ok) { sendFail = resp; return; }
+          finalResp = resp;
         }
-        if (idx < parts.length - 1 && !finalResp.ok) return finalResp;
       }
+      var workers = [];
+      for (var wi = 0; wi < conc; wi++) workers.push(partWorker());
+      await Promise.all(workers);
+      if (retrySmaller) break;
+      if (sendFail) return sendFail;
       if (retrySmaller && chunk > 1500) {
         chunk = Math.max(1500, Math.floor(chunk / 2));
         continue;
@@ -1292,9 +1414,12 @@ def build_js_shim(profile_name="", nonce=""):
     return sendChunkedGet(url, sep, baseP, bytes, fwdHeaders, (init && init.credentials));
   };
 
-  // Hybrid WebSocket: native WS when direct, automatic GET-polling WS tunnel when behind GET-only CDN (e.g. Yandex CDN)
+  // Hybrid WebSocket: always use the GET-polling tunnel for relay sockets. Telegram's
+  // WebView runs this page in a sandboxed iframe and can block native WebSocket before
+  // it ever reaches the network; the GET tunnel works over same-origin fetch everywhere.
+  // Native WS is still used for unrelated URLs.
   if (OrigWS) {
-    var forceGetWs = false;
+    var forceGetWs = true;
     function HybridWebSocket(url, protocols) {
       var wsStr = String(url);
       if (wsStr.indexOf("/api/v1/") === -1) {
@@ -1495,7 +1620,7 @@ def build_js_shim(profile_name="", nonce=""):
     HybridWebSocket.OPEN = 1;
     HybridWebSocket.CLOSING = 2;
     HybridWebSocket.CLOSED = 3;
-    HybridWebSocket.prototype = OrigWS.prototype;
+    // Do not inherit OrigWS.prototype: native url/readyState getters throw Illegal invocation on plain objects.
     window.WebSocket = HybridWebSocket;
   }
 })();
@@ -1669,6 +1794,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
             with tun["cond"]:
                 if not tun["queue"] and not tun["closed"]:
                     tun["cond"].wait(timeout=18.0)
+                if tun["queue"] and not tun["closed"]:
+                    _coal_target = max(0, int(SETTINGS.get("ws_coalesce_bytes", 65536)))
+                    _coal_ms = max(0, min(200, int(SETTINGS.get("ws_coalesce_ms", 20))))
+                    _coal_deadline = time.time() + (_coal_ms / 1000.0)
+                    while tun["queued_bytes"] < _coal_target and not tun["closed"]:
+                        _coal_remain = _coal_deadline - time.time()
+                        if _coal_remain <= 0:
+                            break
+                        tun["cond"].wait(timeout=_coal_remain)
                 while tun["queue"] and len(batch) < 1048576:
                     op, msg = tun["queue"].popleft()
                     tun["queued_bytes"] = max(0, tun["queued_bytes"] - len(msg))
@@ -1770,11 +1904,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
             cl_sock = self.connection
             sockets = [cl_sock, upstream_sock]
             while True:
-                rlist, _, xlist = select.select(sockets, [], sockets, 15.0)
+                rlist, _, xlist = select.select(sockets, [], sockets, 5.0)
                 if xlist:
                     break
                 now_t = time.time()
-                if now_t - last_quota_chk >= 2.5:
+                if now_t - last_quota_chk >= 0.5:
                     last_quota_chk = now_t
                     allowed_now, _, _ = check_client_access(real_ip, client_key)
                     if not allowed_now:
@@ -1786,12 +1920,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     data = cl_sock.recv(65536)
                     if not data:
                         break
+                    apply_media_shaper(client_key, len(data))
                     upstream_sock.sendall(data)
                     add_streaming_bytes(client_key, bytes_up=len(data))
                 if upstream_sock in rlist:
                     data = upstream_sock.recv(65536)
                     if not data:
                         break
+                    apply_media_shaper(client_key, len(data))
                     cl_sock.sendall(data)
                     add_streaming_bytes(client_key, bytes_down=len(data))
         except Exception:
@@ -2251,10 +2387,14 @@ def build_stats_snapshot(period=""):
             "online": is_online,
             "ip_banned": ip_banned,
             "device_banned": dev_banned,
-            "banned": ip_banned or dev_banned
+            "banned": ip_banned or dev_banned,
+            "media_shaped": is_client_media_shaped(ckey)
         })
 
     clients_out.sort(key=lambda c: (1 if c["online"] else 0, c["day_bytes"], c["total_bytes"], c["last_seen"]), reverse=True)
+    shaped_devices = sum(1 for c in clients_out if c.get("media_shaped"))
+    quota_exceeded_count = sum(1 for c in clients_out if c.get("quota_exceeded"))
+    banned_count = sum(1 for c in clients_out if c.get("banned"))
 
     return {
         "ok": True,
@@ -2268,6 +2408,9 @@ def build_stats_snapshot(period=""):
         "online_ips": len(online_ips),
         "online_cdn": online_cdn,
         "online_direct": online_direct,
+        "shaped_devices": shaped_devices,
+        "quota_exceeded_count": quota_exceeded_count,
+        "banned_count": banned_count,
         "total_cdn_seen": total_cdn_seen,
         "total_direct_seen": total_direct_seen,
         "total_devices_seen": len(clients_out),
@@ -2290,6 +2433,11 @@ def build_stats_snapshot(period=""):
             "session_ttl_sec": SETTINGS["session_ttl_sec"],
             "default_quota_bytes": SETTINGS["default_quota_bytes"],
             "default_quota_period": SETTINGS["default_quota_period"],
+            "cdn_only_quota": SETTINGS.get("cdn_only_quota", False),
+            "media_shaper_enabled": SETTINGS.get("media_shaper_enabled", False),
+            "media_threshold_mb": SETTINGS.get("media_threshold_mb", 500),
+            "media_speed_limit_kbps": SETTINGS.get("media_speed_limit_kbps", 1024),
+            "media_fast_lane_kb": SETTINGS.get("media_fast_lane_kb", 128),
             "cdn_domains": SETTINGS["cdn_domains"],
             "banned_ips": SETTINGS["banned_ips"],
             "banned_keys": SETTINGS["banned_keys"]
@@ -2374,12 +2522,26 @@ class AdminApiHandler(BaseHTTPRequestHandler):
                         SETTINGS["default_quota_period"] = per
                 if SETTINGS["default_quota_period"] == "unlimited":
                     SETTINGS["default_quota_bytes"] = 0
+                if "cdn_only_quota" in data:
+                    SETTINGS["cdn_only_quota"] = bool(data["cdn_only_quota"])
+                if "media_shaper_enabled" in data:
+                    SETTINGS["media_shaper_enabled"] = bool(data["media_shaper_enabled"])
+                if "media_threshold_mb" in data:
+                    SETTINGS["media_threshold_mb"] = max(1, min(100000, int(data["media_threshold_mb"] or 500)))
+                if "media_speed_limit_kbps" in data:
+                    SETTINGS["media_speed_limit_kbps"] = max(32, min(100000, int(data["media_speed_limit_kbps"] or 1024)))
+                if "media_fast_lane_kb" in data:
+                    SETTINGS["media_fast_lane_kb"] = max(16, min(4096, int(data["media_fast_lane_kb"] or 128)))
                 if "cdn_domains" in data and isinstance(data["cdn_domains"], list):
                     SETTINGS["cdn_domains"] = sorted(set(str(x).strip().lower() for x in data["cdn_domains"] if str(x).strip()))
                 if "banned_ips" in data and isinstance(data["banned_ips"], list):
                     SETTINGS["banned_ips"] = sorted(set(str(x).strip() for x in data["banned_ips"] if str(x).strip()))
+                    for bip in SETTINGS["banned_ips"]:
+                        close_tunnels_for_client(real_ip=bip)
                 if "banned_keys" in data and isinstance(data["banned_keys"], list):
                     SETTINGS["banned_keys"] = sorted(set(str(x).strip() for x in data["banned_keys"] if str(x).strip()))
+                    for bk in SETTINGS["banned_keys"]:
+                        close_tunnels_for_client(client_key=bk)
                 save_settings()
                 self._send_json(200, {"ok": True, "settings": dict(SETTINGS)})
 

@@ -56,6 +56,7 @@ PROFILE_PATHS_FILE = "/etc/tproxy-server/profile_paths.json"
 PROFILE_QUOTAS_FILE = "/etc/tproxy-server/profile_quotas.json"
 REMOTE_AD_MTPROXY_FILE = "/etc/tproxy-server/remote_ad_mtproxy.json"
 AD_REDIRECTS_FILE = "/etc/tproxy-server/ad_redirects.json"
+PUBLIC_STATUS_FILE = "/etc/tproxy-server/public_status.json"
 XRAY_SOCKS_PORT = 11808
 XRAY_HTTP_PORT = 11809
 XRAY_TPROXY_PORT = 12346
@@ -373,6 +374,34 @@ def load_profiles_data():
         return []
 
 
+def normalize_profile_secret(raw_secret, name=""):
+    """Accept 32/34/36 hex OR base64url (21-28 chars) and normalize to lowercase hex for tproxy-server."""
+    s = str(raw_secret or "").strip()
+    s_low = s.lower()
+    if len(s_low) in (32, 34, 36) and re.match(r"^[0-9a-f]+$", s_low):
+        return s_low
+    if re.match(r"^[A-Za-z0-9_-]{21,28}=*$", s):
+        try:
+            pad = "=" * ((4 - len(s) % 4) % 4)
+            raw = base64.urlsafe_b64decode(s + pad)
+            if 16 <= len(raw) <= 20:
+                return raw.hex()
+        except Exception:
+            pass
+    raise ValueError(f"Секрет для {name or 'устройства'} должен быть 32/34 hex или base64url")
+
+
+def secret_to_webproxy_b64u(hex_secret):
+    """Convert hex secret to unpadded base64url for t.me/webproxy links (fixes Telegram Desktop rejection of dd-hex)."""
+    s = str(hex_secret or "").strip()
+    if re.match(r"^[0-9a-fA-F]+$", s) and len(s) % 2 == 0 and len(s) >= 32:
+        try:
+            return base64.urlsafe_b64encode(bytes.fromhex(s)).decode("ascii").rstrip("=")
+        except Exception:
+            return s
+    return s
+
+
 def save_profiles_data(profiles_list):
     if not isinstance(profiles_list, list):
         raise ValueError("Профили должны быть списком")
@@ -387,7 +416,7 @@ def save_profiles_data(profiles_list):
     validated = []
     for p in profiles_list:
         name = str(p.get("name", "")).strip()
-        secret = str(p.get("secret", "")).strip().lower()
+        secret = normalize_profile_secret(p.get("secret", ""), name)
         backend = str(p.get("backend", "127.0.0.1:9067")).strip()
         if "public_host" in p:
             public_host = normalize_public_host(p.get("public_host", ""))
@@ -403,9 +432,6 @@ def save_profiles_data(profiles_list):
 
         if carrier not in PROTOCOLS:
             raise ValueError(f"Неизвестный протокол: {carrier}")
-            
-        if len(secret) not in (32, 34) or not re.match(r"^[0-9a-f]+$", secret):
-            raise ValueError(f"Секрет для {name} должен быть 32 hex или 34 hex (с dd)")
 
         limits = p.get("limits") or {}
         max_sessions = int(p.get("max_sessions", limits.get("max_sessions", 0)))
@@ -629,6 +655,216 @@ def load_remote_ad_tunnel():
         "remote_addr": str(d.get("remote_addr", "")).strip(),
         "local_port": REMOTE_AD_TUNNEL_PORT
     }
+
+
+def load_public_status_settings():
+    defaults = {
+        "enabled": True,
+        "title": "Статус и стабильность прокси",
+        "subtitle": "Защищённый высокоскоростной доступ к Telegram через CDN и прямые узлы",
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "stability_pct": "99.9%",
+        "tg_channel": "",
+        "tg_channel_name": "Наш Telegram-канал",
+        "ad_title": "Рекомендуем",
+        "ad_text": "",
+        "ad_url": "",
+        "how_it_works": "1. Подключение шифруется по TLS/WebProxy и проходит через CDN или прямой канал.\n2. Обычные сообщения и звонки идут по выделенной быстрой линии без задержек.\n3. При перегрузке или блокировке узел автоматически переключается на резервный маршрут.",
+        "show_online_count": True,
+        "show_server_load": True
+    }
+    try:
+        if os.path.exists(PUBLIC_STATUS_FILE):
+            with open(PUBLIC_STATUS_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                defaults.update(raw)
+        else:
+            save_public_status_settings(defaults)
+    except Exception:
+        pass
+    return defaults
+
+
+def save_public_status_settings(data):
+    os.makedirs(os.path.dirname(PUBLIC_STATUS_FILE), exist_ok=True)
+    tmp = PUBLIC_STATUS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, PUBLIC_STATUS_FILE)
+
+
+def _parse_iso_ts(iso_str):
+    s = str(iso_str or "").strip()
+    if not s:
+        return int(time.time())
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            import calendar
+            dt = time.strptime(s, fmt)
+            return int(calendar.timegm(dt))
+        except Exception:
+            continue
+    return int(time.time())
+
+
+def build_public_status_payload():
+    cfg = load_public_status_settings()
+    cdn_ok, cdn_stats = query_cdn_bridge("/stats")
+    metrics_data = read_metrics()
+    live_sess = int(metrics_data.get("values", {}).get("tproxy_sessions_live", 0))
+    online_cdn = int(cdn_stats.get("online_cdn", 0)) if cdn_ok else 0
+    online_direct = int(cdn_stats.get("online_direct", 0)) if cdn_ok else 0
+    online_devices = int(cdn_stats.get("online_devices", 0)) if cdn_ok else 0
+    online_total = max(online_devices, live_sess)
+
+    with TELEM_LOCK:
+        last_pt = TELEM_FAST[-1] if TELEM_FAST else {}
+    started_ts = _parse_iso_ts(cfg.get("started_at"))
+    uptime_sec = max(0, int(time.time()) - started_ts)
+
+    return {
+        "enabled": bool(cfg.get("enabled", True)),
+        "title": cfg.get("title", "Статус и стабильность прокси"),
+        "subtitle": cfg.get("subtitle", ""),
+        "started_at": cfg.get("started_at", ""),
+        "started_ts": started_ts,
+        "uptime_sec": uptime_sec,
+        "stability_pct": cfg.get("stability_pct", "99.9%"),
+        "online_total": online_total if cfg.get("show_online_count", True) else None,
+        "online_cdn": online_cdn if cfg.get("show_online_count", True) else None,
+        "online_direct": online_direct if cfg.get("show_online_count", True) else None,
+        "show_online_count": bool(cfg.get("show_online_count", True)),
+        "show_server_load": bool(cfg.get("show_server_load", True)),
+        "cpu_pct": round(float(last_pt.get("cpu", 0.0)), 1) if cfg.get("show_server_load", True) else None,
+        "ram_pct": round(float(last_pt.get("ram", 0.0)), 1) if cfg.get("show_server_load", True) else None,
+        "tg_channel": cfg.get("tg_channel", ""),
+        "tg_channel_name": cfg.get("tg_channel_name", "Наш Telegram-канал"),
+        "ad_title": cfg.get("ad_title", "Рекомендуем"),
+        "ad_text": cfg.get("ad_text", ""),
+        "ad_url": cfg.get("ad_url", ""),
+        "how_it_works": cfg.get("how_it_works", ""),
+        "updated_at": int(time.time())
+    }
+
+
+def render_public_status_html():
+    return """<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Статус сервиса</title>
+  <style>
+    :root { --bg:#080c14; --card:#101726; --border:rgba(255,255,255,0.08); --text:#f1f5f9; --dim:#94a3b8; --accent:#38bdf8; --ok:#22c55e; }
+    * { box-sizing:border-box; margin:0; padding:0; }
+    body { background:radial-gradient(circle at top,#111d35 0%,var(--bg) 60%); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; min-height:100vh; padding:24px 16px 48px; }
+    .wrap { max-width:860px; margin:0 auto; }
+    .hero { text-align:center; padding:24px 0 28px; }
+    .pill { display:inline-flex; align-items:center; gap:8px; padding:6px 14px; border-radius:999px; background:rgba(34,197,94,0.12); border:1px solid rgba(34,197,94,0.3); color:#4ade80; font-size:13px; font-weight:600; margin-bottom:14px; }
+    .dot { width:8px; height:8px; border-radius:50%; background:var(--ok); box-shadow:0 0 10px var(--ok); animation:pulse 1.8s infinite; }
+    @keyframes pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:.45;transform:scale(.85)} }
+    h1 { font-size:clamp(24px,4vw,34px); font-weight:800; letter-spacing:-0.02em; margin-bottom:8px; }
+    .sub { color:var(--dim); font-size:15px; max-width:620px; margin:0 auto; line-height:1.5; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:14px; margin:20px 0; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:18px; backdrop-filter:blur(10px); }
+    .k { font-size:12px; color:var(--dim); text-transform:uppercase; letter-spacing:0.05em; margin-bottom:8px; }
+    .v { font-size:26px; font-weight:800; color:#fff; }
+    .d { font-size:12px; color:var(--dim); margin-top:6px; }
+    .sec { margin-top:18px; }
+    .sec h2 { font-size:16px; font-weight:700; margin-bottom:12px; color:#fff; }
+    .steps { display:grid; gap:10px; }
+    .step { background:rgba(255,255,255,0.03); border:1px solid var(--border); border-radius:12px; padding:12px 14px; font-size:14px; line-height:1.5; color:#cbd5e1; }
+    .promo { background:linear-gradient(135deg,rgba(56,189,248,0.12),rgba(139,92,246,0.12)); border:1px solid rgba(56,189,248,0.28); border-radius:16px; padding:20px; margin-top:18px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:14px; }
+    .btn { display:inline-flex; align-items:center; gap:8px; padding:10px 18px; border-radius:10px; background:var(--accent); color:#04101d; font-weight:700; font-size:14px; text-decoration:none; transition:transform .15s,opacity .15s; }
+    .btn:hover { opacity:.92; transform:translateY(-1px); }
+    .btn-sec { background:rgba(255,255,255,0.1); color:#fff; border:1px solid var(--border); }
+    .foot { text-align:center; margin-top:26px; font-size:12px; color:var(--dim); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hero">
+      <div class="pill"><span class="dot"></span><span id="stBadge">Работает стабильно</span></div>
+      <h1 id="stTitle">Статус и стабильность прокси</h1>
+      <p class="sub" id="stSub">Загрузка данных...</p>
+    </div>
+    <div class="grid" id="stGrid">
+      <div class="card"><div class="k">Держим сервер</div><div class="v" id="stUptime">—</div><div class="d" id="stStarted">Старт: —</div></div>
+      <div class="card" id="cardOnline"><div class="k">Подключено сейчас</div><div class="v" id="stOnline">—</div><div class="d" id="stSplit">CDN / Прямой</div></div>
+      <div class="card"><div class="k">Стабильность</div><div class="v" id="stStab">99.9%</div><div class="d">Авто-переключение маршрутов</div></div>
+      <div class="card" id="cardLoad"><div class="k">Нагрузка узла</div><div class="v" id="stLoad">—</div><div class="d">CPU / RAM сервера</div></div>
+    </div>
+    <div class="card sec" id="howCard">
+      <h2>Как это работает</h2>
+      <div class="steps" id="stHow"></div>
+    </div>
+    <div class="promo" id="promoBox" style="display:none;">
+      <div style="flex:1;min-width:220px;">
+        <div style="font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--accent);font-weight:700;margin-bottom:4px;" id="adTitle">Рекомендуем</div>
+        <div style="font-size:15px;color:#fff;line-height:1.45;" id="adText"></div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <a class="btn" id="tgBtn" href="#" target="_blank" rel="noopener" style="display:none;">Наш Telegram</a>
+        <a class="btn btn-sec" id="adBtn" href="#" target="_blank" rel="noopener" style="display:none;">Подробнее</a>
+      </div>
+    </div>
+    <div class="foot">Обновляется автоматически каждые 10 секунд · <span id="stUpdated">—</span></div>
+  </div>
+<script>
+function fmtUptime(sec){
+  sec = Math.max(0, Number(sec||0));
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d} дн. ${h} ч.`;
+  if (h > 0) return `${h} ч. ${m} мин.`;
+  return `${m} мин.`;
+}
+async function refresh(){
+  try{
+    const base = window.location.pathname.replace(/\\/status\\/?$/, "");
+    const r = await fetch(base + "/api/public_status", {cache:"no-store"});
+    const d = await r.json();
+    if (!d.enabled){ document.body.innerHTML = "<div style='text-align:center;padding:60px;color:#94a3b8;'>Страница статуса отключена администратором.</div>"; return; }
+    document.title = d.title || "Статус сервиса";
+    document.getElementById("stTitle").textContent = d.title || "Статус и стабильность";
+    document.getElementById("stSub").textContent = d.subtitle || "";
+    document.getElementById("stBadge").textContent = "Работает стабильно · " + (d.stability_pct || "99.9%");
+    document.getElementById("stStab").textContent = d.stability_pct || "99.9%";
+    document.getElementById("stUptime").textContent = fmtUptime(d.uptime_sec);
+    document.getElementById("stStarted").textContent = d.started_at ? ("С " + d.started_at.replace("T"," ").replace("Z"," UTC")) : "";
+    const co = document.getElementById("cardOnline");
+    if (d.show_online_count){
+      co.style.display = "";
+      document.getElementById("stOnline").textContent = String(d.online_total ?? 0);
+      document.getElementById("stSplit").textContent = `CDN: ${d.online_cdn ?? 0} · Прямой: ${d.online_direct ?? 0}`;
+    } else { co.style.display = "none"; }
+    const cl = document.getElementById("cardLoad");
+    if (d.show_server_load){
+      cl.style.display = "";
+      document.getElementById("stLoad").textContent = `${d.cpu_pct ?? 0}% / ${d.ram_pct ?? 0}%`;
+    } else { cl.style.display = "none"; }
+    const lines = String(d.how_it_works || "").split("\\n").map(s=>s.trim()).filter(Boolean);
+    document.getElementById("howCard").style.display = lines.length ? "" : "none";
+    document.getElementById("stHow").innerHTML = lines.map(l=>`<div class="step"></div>`).join("");
+    Array.from(document.querySelectorAll("#stHow .step")).forEach((el,i)=>{ el.textContent = lines[i]; });
+    const hasPromo = Boolean(d.tg_channel || d.ad_text);
+    document.getElementById("promoBox").style.display = hasPromo ? "flex" : "none";
+    document.getElementById("adTitle").textContent = d.ad_title || "Наш канал и новости";
+    document.getElementById("adText").textContent = d.ad_text || "Подписывайтесь на наш канал, чтобы получать актуальные ссылки и новости.";
+    const tgBtn = document.getElementById("tgBtn");
+    if (d.tg_channel){ tgBtn.style.display = "inline-flex"; tgBtn.href = d.tg_channel; tgBtn.textContent = d.tg_channel_name || "Наш Telegram"; } else { tgBtn.style.display = "none"; }
+    const adBtn = document.getElementById("adBtn");
+    if (d.ad_url){ adBtn.style.display = "inline-flex"; adBtn.href = d.ad_url; } else { adBtn.style.display = "none"; }
+    document.getElementById("stUpdated").textContent = new Date().toLocaleTimeString();
+  }catch(e){}
+}
+refresh();
+setInterval(refresh, 10000);
+</script>
+</body>
+</html>"""
 
 
 def load_ad_redirects():
@@ -1727,8 +1963,26 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(HTTPStatus.NOT_FOUND, "admin.html not found")
                 return
 
+        if path == "/status":
+            payload = render_public_status_html().encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if path == "/api/public_status":
+            self.send_json(200, build_public_status_payload())
+            return
+
         if not self.authorized():
             self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "Необходима авторизация", "auth": False})
+            return
+
+        if path == "/api/status_settings":
+            self.send_json(200, {"ok": True, "settings": load_public_status_settings()})
             return
 
         if path == "/api/health":
@@ -1872,9 +2126,11 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     route_type = "xray"
 
+                sec_b64u = secret_to_webproxy_b64u(sec)
                 enriched.append({
                     "name": name,
                     "secret": sec,
+                    "secret_b64u": sec_b64u,
                     "carrier_mode": p.get("carrier_mode", "https"),
                     "public_host": p.get("public_host", ""),
                     "effective_host": profile_host,
@@ -1897,10 +2153,11 @@ class Handler(BaseHTTPRequestHandler):
                     "day_down": d_down,
                     "day_up": d_up,
                     "day_bytes": d_down + d_up,
-                    "link_https": f"https://t.me/webproxy?server={srv_enc}&secret={sec}",
-                    "link_tg": f"tg://webproxy?server={srv_enc}&secret={sec}",
-                    "link_https_cdn": f"https://t.me/webproxy?server={srv_cdn_enc}&secret={sec}" if srv_cdn_enc else "",
-                    "link_tg_cdn": f"tg://webproxy?server={srv_cdn_enc}&secret={sec}" if srv_cdn_enc else ""
+                    "link_https": f"https://t.me/webproxy?server={srv_enc}&secret={sec_b64u}",
+                    "link_tg": f"tg://webproxy?server={srv_enc}&secret={sec_b64u}",
+                    "link_https_hex": f"https://t.me/webproxy?server={srv_enc}&secret={sec}",
+                    "link_https_cdn": f"https://t.me/webproxy?server={srv_cdn_enc}&secret={sec_b64u}" if srv_cdn_enc else "",
+                    "link_tg_cdn": f"tg://webproxy?server={srv_cdn_enc}&secret={sec_b64u}" if srv_cdn_enc else ""
                 })
             self.send_json(200, {
                 "profiles": enriched,
@@ -2239,6 +2496,20 @@ class Handler(BaseHTTPRequestHandler):
                     store["active_id"] = ""
                 save_ad_redirects(store)
                 self.send_json(200, {"ok": True, "redirects": store})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/api/status_settings":
+            try:
+                data = self.body_json()
+                cur = load_public_status_settings()
+                for k in ("enabled", "show_online_count", "show_server_load"):
+                    if k in data:
+                        cur[k] = bool(data[k])
+                for k in ("title", "subtitle", "started_at", "stability_pct", "tg_channel", "tg_channel_name", "ad_title", "ad_text", "ad_url", "how_it_works"):
+                    if k in data:
+                        cur[k] = str(data[k] or "").strip()
+                save_public_status_settings(cur)
+                self.send_json(200, {"ok": True, "settings": cur})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
         elif path == "/api/cdn/settings":
