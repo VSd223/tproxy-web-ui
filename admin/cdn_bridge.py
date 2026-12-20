@@ -457,21 +457,15 @@ def allowed_upstream_hosts(cfg, profiles):
 def resolve_upstream_host(client_host=""):
     """Pick the Host header to send to tproxy-server.
 
-    A profile may be bound to a CDN domain or to the plain domain, so the
-    client's own Host must be forwarded instead of being rewritten to a single
-    global hostname. Unknown hosts fall back to the configured public host so
-    edge-node Host headers never break normal traffic.
+    Stock tproxy-server only accepts the configured public_hostname from
+    config.json and rejects other Host headers (such as CDN domains) with 404.
     """
-    cfg, profiles, _, _ = _load_tproxy_metadata()
-    candidate = str(client_host or "").split(":", 1)[0].strip().lower()
-    hosts = allowed_upstream_hosts(cfg, profiles)
-    if candidate and candidate in hosts:
-        return candidate
-    for fallback in (PUBLIC_HOST, cfg.get("public_hostname", "")):
+    cfg, _, _, _ = _load_tproxy_metadata()
+    for fallback in (cfg.get("public_hostname", ""), PUBLIC_HOST):
         host = str(fallback or "").strip().lower().split(":", 1)[0]
         if host:
             return host
-    return candidate
+    return str(client_host or "").split(":", 1)[0].strip().lower()
 
 
 def b64u_encode(raw_bytes):
@@ -538,6 +532,51 @@ def match_bridge_profile(bridge_token, host_header, req_path):
         if pname in names and clean_req_path and str(cpath or "").strip("/") == clean_req_path:
             return pname
     return ""
+
+
+def translate_bridge_for_upstream(bridge_token, host_header, req_path):
+    """If client connected via a CDN domain (e.g. admin.prtw.ru), re-sign ?bridge=
+    for tproxy-server's configured public_hostname so stock tproxy-server accepts it.
+    """
+    cfg, profiles, _, _ = _load_tproxy_metadata()
+    pub_h = str(cfg.get("public_hostname", "") or PUBLIC_HOST).strip().lower().split(":", 1)[0]
+    req_h = str(host_header or "").split(":", 1)[0].strip().lower()
+    if not pub_h or not bridge_token or not req_h or req_h == pub_h:
+        return bridge_token
+    bp = str(cfg.get("base_path", "")).strip("/")
+    clean_req_path = (req_path or "").strip("/")
+    paths_to_try = [bp] if bp else [""]
+    if clean_req_path and clean_req_path not in paths_to_try:
+        paths_to_try.append(clean_req_path)
+
+    for p in profiles:
+        sec_hex = str(p.get("secret", "")).strip().lower()
+        if not sec_hex:
+            continue
+        key_candidates = []
+        try:
+            key_candidates.append(bytes.fromhex(sec_hex))
+            if sec_hex.startswith("dd") and len(sec_hex) == 34:
+                key_candidates.append(bytes.fromhex(sec_hex[2:]))
+        except ValueError:
+            continue
+        for kbytes in key_candidates:
+            for pt in paths_to_try:
+                if pt:
+                    in_ctxs = [
+                        f"tdesktop-web-proxy-bridge-v2\n{req_h}\n{pt}".encode("utf-8"),
+                        f"tdesktop-web-proxy-bridge-v2\n{req_h}\n/{pt}".encode("utf-8"),
+                        f"tdesktop-web-proxy-bridge-v1\n{req_h}".encode("utf-8"),
+                    ]
+                    out_ctx = f"tdesktop-web-proxy-bridge-v2\n{pub_h}\n{bp or pt}".encode("utf-8")
+                else:
+                    in_ctxs = [f"tdesktop-web-proxy-bridge-v1\n{req_h}".encode("utf-8")]
+                    out_ctx = f"tdesktop-web-proxy-bridge-v1\n{pub_h}".encode("utf-8")
+                for ctx in in_ctxs:
+                    calc = b64u_encode(hmac.new(kbytes, ctx, hashlib.sha256).digest())
+                    if hmac.compare_digest(calc, bridge_token):
+                        return b64u_encode(hmac.new(kbytes, out_ctx, hashlib.sha256).digest())
+    return bridge_token
 
 
 def parse_device_ua(ua):
@@ -2058,7 +2097,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or "0")
         body = self.rfile.read(length) if length > 0 else None
 
-        if any(k in qs for k in ("_t", "_did", "_p", "_h", "_hds")):
+        if has_bridge_q and qs.get("bridge"):
+            clean_q = {k: v for k, v in qs.items() if k not in ("_t", "_did", "_p", "_h", "_hds")}
+            clean_q["bridge"] = [translate_bridge_for_upstream(qs["bridge"][0], self.headers.get("Host", ""), parsed.path)]
+            fwd_base_p = parsed.path if parsed.path.endswith("/") else (parsed.path + "/")
+            q_str = urlencode(clean_q, doseq=True)
+            fwd_path = f"{fwd_base_p}?{q_str}" if q_str else fwd_base_p
+        elif any(k in qs for k in ("_t", "_did", "_p", "_h", "_hds")):
             clean_q = {k: v for k, v in qs.items() if k not in ("_t", "_did", "_p", "_h", "_hds")}
             q_str = urlencode(clean_q, doseq=True)
             fwd_path = f"{parsed.path}?{q_str}" if q_str else parsed.path
