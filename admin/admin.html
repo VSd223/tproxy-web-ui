@@ -1278,9 +1278,12 @@ small{color:var(--text-faint);font-size:11px}
           <small>Применяется индивидуально к каждому подключившемуся устройству по этой ссылке.</small>
         </div>
         <div class="form-group">
-          <label>Свой путь (base_path для этого профиля)</label>
-          <input type="text" id="clientCustomPath" placeholder="Пусто = общий путь сайта (например: vip/route1)">
-          <small>Оставьте пустым для общего пути или задайте уникальный путь только для этого профиля.</small>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <label style="margin:0;">Свой путь (изолированный путь только для этого профиля/CDN)</label>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('clientCustomPath').value='cdn/'+Math.random().toString(36).slice(2,8)">Уникальный путь</button>
+          </div>
+          <input type="text" id="clientCustomPath" placeholder="Пусто = общий путь сайта (например: cdn/a7k2m9)">
+          <small>Свой уникальный путь гарантирует, что CDN-ссылка не будет конфликтовать с другими хостингами.</small>
         </div>
         <div class="form-group"><label>Бэкенд</label><input type="text" id="clientBackend" value="127.0.0.1:9067" required></div>
         <div class="form-group">

@@ -539,19 +539,26 @@ def match_bridge_profile(bridge_token, host_header, req_path):
 
 
 def translate_bridge_for_upstream(bridge_token, host_header, req_path):
-    """If client connected via a CDN domain (e.g. admin.prtw.ru), re-sign ?bridge=
-    for tproxy-server's configured public_hostname so stock tproxy-server accepts it.
+    """If client connected via a CDN domain or a per-profile custom_path, re-sign ?bridge=
+    for tproxy-server's configured public_hostname + base_path so stock tproxy-server accepts it.
     """
-    cfg, profiles, _, _ = _load_tproxy_metadata()
+    cfg, profiles, custom_paths, _ = _load_tproxy_metadata()
     pub_h = str(cfg.get("public_hostname", "") or PUBLIC_HOST).strip().lower().split(":", 1)[0]
     req_h = str(host_header or "").split(":", 1)[0].strip().lower()
-    if not pub_h or not bridge_token or not req_h or req_h == pub_h:
-        return bridge_token
     bp = str(cfg.get("base_path", "")).strip("/")
     clean_req_path = (req_path or "").strip("/")
+    if not pub_h or not bridge_token or not req_h:
+        return bridge_token
+    if req_h == pub_h and clean_req_path == bp:
+        return bridge_token
+
     paths_to_try = [bp] if bp else [""]
     if clean_req_path and clean_req_path not in paths_to_try:
         paths_to_try.append(clean_req_path)
+    for cp in custom_paths.values():
+        cps = str(cp or "").strip("/")
+        if cps and cps not in paths_to_try:
+            paths_to_try.append(cps)
 
     for p in profiles:
         sec_hex = str(p.get("secret", "")).strip().lower()
@@ -572,15 +579,38 @@ def translate_bridge_for_upstream(bridge_token, host_header, req_path):
                         f"tdesktop-web-proxy-bridge-v2\n{req_h}\n/{pt}".encode("utf-8"),
                         f"tdesktop-web-proxy-bridge-v1\n{req_h}".encode("utf-8"),
                     ]
-                    out_ctx = f"tdesktop-web-proxy-bridge-v2\n{pub_h}\n{bp or pt}".encode("utf-8")
                 else:
                     in_ctxs = [f"tdesktop-web-proxy-bridge-v1\n{req_h}".encode("utf-8")]
-                    out_ctx = f"tdesktop-web-proxy-bridge-v1\n{pub_h}".encode("utf-8")
+                out_ctx = (
+                    f"tdesktop-web-proxy-bridge-v2\n{pub_h}\n{bp}".encode("utf-8")
+                    if bp else
+                    f"tdesktop-web-proxy-bridge-v1\n{pub_h}".encode("utf-8")
+                )
                 for ctx in in_ctxs:
                     calc = b64u_encode(hmac.new(kbytes, ctx, hashlib.sha256).digest())
                     if hmac.compare_digest(calc, bridge_token):
                         return b64u_encode(hmac.new(kbytes, out_ctx, hashlib.sha256).digest())
     return bridge_token
+
+
+def rewrite_custom_path_to_upstream(req_path):
+    """Map a per-profile custom_path (e.g. /cdn/s1/api/v1/...) onto tproxy-server's base_path."""
+    cfg, _, custom_paths, _ = _load_tproxy_metadata()
+    bp = str(cfg.get("base_path", "")).strip("/")
+    p_clean = req_path or "/"
+    for cp in custom_paths.values():
+        cps = str(cp or "").strip("/")
+        if not cps:
+            continue
+        prefix = "/" + cps
+        if p_clean == prefix or p_clean.startswith(prefix + "/"):
+            rest = p_clean[len(prefix):]
+            if bp:
+                up = "/" + bp + (rest if rest else "/")
+            else:
+                up = rest if rest else "/"
+            return up, cps
+    return req_path, ""
 
 
 def parse_device_ua(ua):
@@ -2102,7 +2132,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
             clean_q = {k: v for k, v in qs.items() if k not in SHIM_PARAMS}
             q_str = urlencode(clean_q, doseq=True)
-            target_path = f"{parsed.path}?{q_str}" if q_str else parsed.path
+            up_path, _ = rewrite_custom_path_to_upstream(parsed.path)
+            target_path = f"{up_path}?{q_str}" if q_str else up_path
 
             req_headers = dict(req_headers_for_auth)
             if "_ct" in qs and qs["_ct"][0]:
@@ -2143,16 +2174,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or "0")
         body = self.rfile.read(length) if length > 0 else None
 
+        up_path, matched_cp = rewrite_custom_path_to_upstream(parsed.path)
         if has_bridge_q and qs.get("bridge"):
             clean_q = {k: v for k, v in qs.items() if k not in ("_t", "_did", "_p", "_h", "_hds")}
             clean_q["bridge"] = [translate_bridge_for_upstream(qs["bridge"][0], self.headers.get("Host", ""), parsed.path)]
-            fwd_base_p = parsed.path if parsed.path.endswith("/") else (parsed.path + "/")
+            fwd_base_p = up_path if up_path.endswith("/") else (up_path + "/")
             q_str = urlencode(clean_q, doseq=True)
             fwd_path = f"{fwd_base_p}?{q_str}" if q_str else fwd_base_p
-        elif any(k in qs for k in ("_t", "_did", "_p", "_h", "_hds")):
+        elif any(k in qs for k in ("_t", "_did", "_p", "_h", "_hds")) or matched_cp:
             clean_q = {k: v for k, v in qs.items() if k not in ("_t", "_did", "_p", "_h", "_hds")}
             q_str = urlencode(clean_q, doseq=True)
-            fwd_path = f"{parsed.path}?{q_str}" if q_str else parsed.path
+            fwd_path = f"{up_path}?{q_str}" if q_str else up_path
         else:
             fwd_path = self.path
 
@@ -2210,6 +2242,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
             html = r_body.decode("utf-8", "replace")
             req_h = str(self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or chost or "").split(",", 1)[0].split(":", 1)[0].strip().lower()
             up_h = resolve_upstream_host(req_h)
+            cfg_cur, _, _, _ = _load_tproxy_metadata()
+            bp_cur = str(cfg_cur.get("base_path", "")).strip("/")
+            if matched_cp and up_h and req_h:
+                old_base = f"https://{up_h}/{bp_cur}/" if bp_cur else f"https://{up_h}/"
+                new_base = f"https://{req_h}/{matched_cp}/"
+                html = html.replace(old_base, new_base)
             if req_h and up_h and req_h != up_h:
                 html = html.replace(f"https://{up_h}/", f"https://{req_h}/").replace(f"wss://{up_h}/", f"wss://{req_h}/").replace(f"wss://{up_h}", f"wss://{req_h}")
                 r_headers = [
