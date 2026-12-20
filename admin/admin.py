@@ -2787,6 +2787,80 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, {"ok": True, "profiles": saved})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
+        elif path == "/api/profiles/test":
+            try:
+                data = self.body_json()
+                target_name = str(data.get("name", "")).strip()
+                profiles = load_profiles_data()
+                prof = next((p for p in profiles if str(p.get("name", "")).strip() == target_name), None)
+                if not prof:
+                    raise ValueError(f"Профиль «{target_name}» не найден")
+
+                checks = []
+                # 1. tproxy-server service & port 8080
+                relay_st, relay_rc = run("systemctl", "is-active", "tproxy-server.service")
+                t0 = time.monotonic()
+                relay_tcp_ok = False
+                relay_err = ""
+                try:
+                    with socket.create_connection(("127.0.0.1", 8080), timeout=2.0):
+                        relay_tcp_ok = True
+                except Exception as exc:
+                    relay_err = str(exc)
+                relay_ms = round((time.monotonic() - t0) * 1000, 1)
+                checks.append({
+                    "name": "tproxy-server (порт 8080)",
+                    "ok": (relay_rc == 0 and relay_tcp_ok),
+                    "detail": f"Активен · {relay_ms} мс" if (relay_rc == 0 and relay_tcp_ok) else f"{relay_st or 'неактивен'} {relay_err}".strip()
+                })
+
+                # 2. Backend target (MTProxy / Xray / Remote Ad)
+                backend = str(prof.get("backend", DIRECT_BACKEND)).strip()
+                b_host, _, b_port_s = backend.rpartition(":")
+                b_host = b_host.strip("[]") or "127.0.0.1"
+                b_port = int(b_port_s) if b_port_s.isdigit() else 9067
+                t1 = time.monotonic()
+                b_ok = False
+                b_err = ""
+                try:
+                    with socket.create_connection((b_host, b_port), timeout=2.5):
+                        b_ok = True
+                except Exception as exc:
+                    b_err = str(exc)
+                b_ms = round((time.monotonic() - t1) * 1000, 1)
+                checks.append({
+                    "name": f"Backend ({backend})",
+                    "ok": b_ok,
+                    "detail": f"Порт доступен · {b_ms} мс" if b_ok else f"Недоступен: {b_err}"
+                })
+
+                # 3. CDN bridge health
+                cdn_ok, cdn_stats = query_cdn_bridge("/stats")
+                checks.append({
+                    "name": "CDN-мост (tproxy-cdn-bridge)",
+                    "ok": bool(cdn_ok),
+                    "detail": f"Онлайн: {cdn_stats.get('online_devices', 0)} устр." if cdn_ok else "Не запущен (опционально для прямого подключения)"
+                })
+
+                # 4. Secret & link check
+                sec = str(prof.get("secret", "")).strip()
+                sec_b64u = secret_to_webproxy_b64u(sec)
+                sec_ok = bool(sec and len(sec_b64u) >= 21)
+                checks.append({
+                    "name": "Секрет и ссылка t.me/webproxy",
+                    "ok": sec_ok,
+                    "detail": f"Base64URL ({len(sec_b64u)} симв.)" if sec_ok else "Неверный формат секрета"
+                })
+
+                all_ok = checks[0]["ok"] and checks[1]["ok"] and checks[3]["ok"]
+                self.send_json(200, {
+                    "ok": all_ok,
+                    "name": target_name,
+                    "latency_ms": round(relay_ms + b_ms, 1),
+                    "checks": checks
+                })
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
         elif path == "/api/profiles/delete":
             try:
                 data = self.body_json()
