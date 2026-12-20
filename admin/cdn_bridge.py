@@ -2162,6 +2162,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     break
             shim = build_js_shim(profile_name=matched_prof, nonce=nonce)
             html = r_body.decode("utf-8", "replace")
+            req_h = str(self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or chost or "").split(",", 1)[0].split(":", 1)[0].strip().lower()
+            up_h = resolve_upstream_host(req_h)
+            if req_h and up_h and req_h != up_h:
+                html = html.replace(f"https://{up_h}/", f"https://{req_h}/").replace(f"wss://{up_h}/", f"wss://{req_h}/").replace(f"wss://{up_h}", f"wss://{req_h}")
+                r_headers = [
+                    (hk, hv.replace(f"wss://{up_h}", f"wss://{req_h}").replace(f"https://{up_h}", f"https://{req_h}") if hk.lower() == "content-security-policy" else hv)
+                    for hk, hv in r_headers
+                ]
             if "<head>" in html:
                 html = html.replace("<head>", "<head>" + shim, 1)
             else:
