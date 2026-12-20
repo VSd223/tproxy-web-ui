@@ -704,6 +704,12 @@ small{color:var(--text-faint);font-size:11px}
               <input type="text" id="cdnBannedIps" placeholder="Пусто = нет заблокированных IP (например: 176.59.1.2, 95.24.3.4)">
             </div>
 
+            <div class="form-group" style="max-width:680px;">
+              <label>Пути других проектов / сайтов на этом же CDN (без 404 от прокси)</label>
+              <textarea id="cdnExternalRoutes" rows="2" placeholder="/RTUVPN -> http://62.173.143.69&#10;/api -> https://site.example.com" style="font-family:ui-monospace,monospace;font-size:12.5px;"></textarea>
+              <small>Формат: <code>/префикс -> http(s)://адрес_другого_хостинга</code> (по одному на строку). Запросы на эти пути будут прозрачно уходить на другой сервер и не получат 404 от прокси.</small>
+            </div>
+
             <div style="margin:14px 0 16px;padding:14px;border-radius:12px;border:1px solid var(--border);background:rgba(255,255,255,0.02);">
               <div style="font-weight:700;color:#fff;font-size:13.5px;margin-bottom:6px;">Умный шейпинг тяжёлых медиа (от 500 МБ+) без задержки сообщений</div>
               <p style="font-size:12px;color:var(--text-dim);margin-bottom:12px;">Обычные текстовые сообщения и короткие пакеты идут по быстрой линии с нулевой задержкой. Когда скачивание тяжёлых медиа/файлов превышает порог, скорость крупных потоков плавно ограничивается.</p>
@@ -2204,6 +2210,7 @@ function renderCdnTables(silent=false){
   setIfIdle("cdnSessionTtl", s.session_ttl_sec || 45);
   setIfIdle("cdnDomains", (s.cdn_domains || []).join(", "));
   setIfIdle("cdnBannedIps", (s.banned_ips || []).join(", "));
+  setIfIdle("cdnExternalRoutes", (s.external_routes || []).map(r => `${r.prefix} -> ${r.upstream}`).join("\n"));
   setIfIdle("cdnMediaThresholdMb", s.media_threshold_mb || 500);
   setIfIdle("cdnMediaSpeedLimitKbps", s.media_speed_limit_kbps || 1024);
   setIfIdle("cdnDirectSpeedLimitKbps", s.direct_speed_limit_kbps || 0);
@@ -2306,6 +2313,15 @@ async function saveCdnSettings(){
   const banned_ips = rawBanned.split(",").map(s => s.trim()).filter(Boolean);
   const rawCdnDomains = document.getElementById("cdnDomains").value || "";
   const cdn_domains = rawCdnDomains.split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+  const external_routes = (document.getElementById("cdnExternalRoutes")?.value || "")
+    .split("\n")
+    .map(l => l.trim())
+    .filter(Boolean)
+    .map(l => {
+      const m = l.split(/\s*->\s*|\s+/);
+      return (m.length >= 2 && m[0].startsWith("/") && /^https?:\/\//i.test(m[1])) ? { prefix: m[0], upstream: m[1] } : null;
+    })
+    .filter(Boolean);
   const cdn_only_quota = Boolean(document.getElementById("cdnOnlyQuota")?.checked);
   const media_shaper_enabled = Boolean(document.getElementById("cdnMediaShaperEnabled")?.checked);
   const media_shaper_cdn_only = Boolean(document.getElementById("cdnMediaShaperCdnOnly")?.checked);
@@ -2318,7 +2334,7 @@ async function saveCdnSettings(){
     await api("api/cdn/settings", {
       method:"POST",
       headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({ max_chunk, real_ip_header, session_ttl_sec, default_quota_period, default_quota_bytes, banned_ips, cdn_domains, cdn_only_quota, media_shaper_enabled, media_shaper_cdn_only, media_threshold_mb, media_speed_limit_kbps, direct_speed_limit_kbps, media_fast_lane_kb })
+      body: JSON.stringify({ max_chunk, real_ip_header, session_ttl_sec, default_quota_period, default_quota_bytes, banned_ips, cdn_domains, external_routes, cdn_only_quota, media_shaper_enabled, media_shaper_cdn_only, media_threshold_mb, media_speed_limit_kbps, direct_speed_limit_kbps, media_fast_lane_kb })
     });
     showToast(default_quota_period === "unlimited" ? "Установлен Безлимит по умолчанию" : `Лимит по умолчанию сохранён: ${formatBytes(default_quota_bytes)} / ${formatPeriodLabel(default_quota_period)}`);
     await Promise.all([loadCdn(), loadProfiles()]);

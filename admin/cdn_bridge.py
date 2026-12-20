@@ -99,6 +99,7 @@ DEFAULT_SETTINGS = {
     "direct_speed_limit_kbps": 0,      # Optional speed limit in KB/s for Direct/WiFi (0 = unlimited / full speed)
     "media_fast_lane_kb": 128,         # Interactive burst allowance (KB) with 0 delay after idle gap
     "cdn_domains": [],                 # optional explicit CDN domains
+    "external_routes": [],             # [{"prefix": "/RTUVPN", "upstream": "http://1.2.3.4:8080"}]
     "banned_ips": [],
     "banned_keys": [],
     "client_overrides": {}
@@ -168,6 +169,16 @@ def load_settings():
                 cdoms = raw.get("cdn_domains", [])
                 if isinstance(cdoms, list):
                     SETTINGS["cdn_domains"] = sorted(set(str(x).strip().lower() for x in cdoms if str(x).strip()))
+                eroutes = raw.get("external_routes", [])
+                if isinstance(eroutes, list):
+                    clean_er = []
+                    for item in eroutes:
+                        if isinstance(item, dict):
+                            pref = "/" + str(item.get("prefix", "")).strip().strip("/")
+                            up = str(item.get("upstream", "")).strip().rstrip("/")
+                            if pref != "/" and up.startswith(("http://", "https://")):
+                                clean_er.append({"prefix": pref, "upstream": up})
+                    SETTINGS["external_routes"] = clean_er
                 banned = raw.get("banned_ips", [])
                 if isinstance(banned, list):
                     SETTINGS["banned_ips"] = sorted(set(str(x).strip() for x in banned if str(x).strip()))
@@ -1937,6 +1948,28 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     return
             except Exception:
                 pass
+        for er in (SETTINGS.get("external_routes") or []):
+            pref = er.get("prefix", "")
+            up_base = er.get("upstream", "")
+            if pref and up_base and (clean_p == pref or clean_p.startswith(pref + "/")):
+                try:
+                    import ssl
+                    ln = int(self.headers.get("Content-Length", "0") or "0")
+                    ebody = self.rfile.read(ln) if ln > 0 else None
+                    target_u = up_base + self.path
+                    ehdrs = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length", "connection", "accept-encoding")}
+                    req = Request(target_u, data=ebody, headers=ehdrs, method=method)
+                    ctx = ssl._create_unverified_context()
+                    with urlopen(req, timeout=15, context=ctx) as resp:
+                        rb = resp.read()
+                        self._send_response(resp.status, list(resp.getheaders()), rb, force_no_cache=False)
+                        return
+                except urllib.error.HTTPError as he:
+                    self._send_response(he.code, list(he.headers.items()), he.read(), force_no_cache=False)
+                    return
+                except Exception as ex:
+                    self.send_error(502, f"External upstream error: {ex}")
+                    return
         qs = parse_qs(parsed.query, keep_blank_values=True)
         did = qs.get("_did", [""])[0]
         client_host_q = qs.get("_h", [""])[0]
@@ -2064,6 +2097,28 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     return
             except Exception:
                 pass
+        for er in (SETTINGS.get("external_routes") or []):
+            pref = er.get("prefix", "")
+            up_base = er.get("upstream", "")
+            if pref and up_base and (clean_p == pref or clean_p.startswith(pref + "/")):
+                try:
+                    import ssl
+                    ln = int(self.headers.get("Content-Length", "0") or "0")
+                    ebody = self.rfile.read(ln) if ln > 0 else None
+                    target_u = up_base + self.path
+                    ehdrs = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length", "connection", "accept-encoding")}
+                    req = Request(target_u, data=ebody, headers=ehdrs, method=method)
+                    ctx = ssl._create_unverified_context()
+                    with urlopen(req, timeout=15, context=ctx) as resp:
+                        rb = resp.read()
+                        self._send_response(resp.status, list(resp.getheaders()), rb, force_no_cache=False)
+                        return
+                except urllib.error.HTTPError as he:
+                    self._send_response(he.code, list(he.headers.items()), he.read(), force_no_cache=False)
+                    return
+                except Exception as ex:
+                    self.send_error(502, f"External upstream error: {ex}")
+                    return
         qs = parse_qs(parsed.query, keep_blank_values=True)
         is_ws_get = (method == "GET" and "_ws" in qs)
         is_tunneled = (method == "GET" and "_m" in qs)
@@ -2578,6 +2633,7 @@ def build_stats_snapshot(period=""):
             "direct_speed_limit_kbps": SETTINGS.get("direct_speed_limit_kbps", 0),
             "media_fast_lane_kb": SETTINGS.get("media_fast_lane_kb", 128),
             "cdn_domains": SETTINGS["cdn_domains"],
+            "external_routes": SETTINGS.get("external_routes", []),
             "banned_ips": SETTINGS["banned_ips"],
             "banned_keys": SETTINGS["banned_keys"]
         },
@@ -2677,6 +2733,15 @@ class AdminApiHandler(BaseHTTPRequestHandler):
                     SETTINGS["media_fast_lane_kb"] = max(16, min(4096, int(data["media_fast_lane_kb"] or 128)))
                 if "cdn_domains" in data and isinstance(data["cdn_domains"], list):
                     SETTINGS["cdn_domains"] = sorted(set(str(x).strip().lower() for x in data["cdn_domains"] if str(x).strip()))
+                if "external_routes" in data and isinstance(data["external_routes"], list):
+                    clean_er = []
+                    for item in data["external_routes"]:
+                        if isinstance(item, dict):
+                            pref = "/" + str(item.get("prefix", "")).strip().strip("/")
+                            up = str(item.get("upstream", "")).strip().rstrip("/")
+                            if pref != "/" and up.startswith(("http://", "https://")):
+                                clean_er.append({"prefix": pref, "upstream": up})
+                    SETTINGS["external_routes"] = clean_er
                 if "banned_ips" in data and isinstance(data["banned_ips"], list):
                     SETTINGS["banned_ips"] = sorted(set(str(x).strip() for x in data["banned_ips"] if str(x).strip()))
                     for bip in SETTINGS["banned_ips"]:
