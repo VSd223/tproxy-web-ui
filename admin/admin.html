@@ -713,6 +713,10 @@ small{color:var(--text-faint);font-size:11px}
                   <span>Включить шейпинг тяжёлых медиа</span>
                 </label>
                 <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;">
+                  <input type="checkbox" id="cdnMediaShaperCdnOnly" style="width:auto;" checked>
+                  <span>Замедляем только CDN (на WiFi / прямом — без урезания)</span>
+                </label>
+                <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;">
                   <input type="checkbox" id="cdnOnlyQuota" style="width:auto;">
                   <span>Применять квоты трафика только к CDN-подключениям</span>
                 </label>
@@ -724,9 +728,14 @@ small{color:var(--text-faint);font-size:11px}
                   <small>По умолчанию 500 МБ в сутки на устройство.</small>
                 </div>
                 <div class="form-group" style="margin-bottom:0;">
-                  <label>Лимит скорости медиа (КБ/с)</label>
+                  <label>Лимит скорости медиа CDN (КБ/с)</label>
                   <input type="number" id="cdnMediaSpeedLimitKbps" min="32" max="100000" value="1024">
                   <small>1024 КБ/с ≈ 8 Мбит/с (512 КБ/с ≈ 4 Мбит/с).</small>
+                </div>
+                <div class="form-group" style="margin-bottom:0;">
+                  <label>Лимит на WiFi / прямом (КБ/с)</label>
+                  <input type="number" id="cdnDirectSpeedLimitKbps" min="0" max="100000" value="0">
+                  <small>0 = без ограничений (полная скорость для WiFi).</small>
                 </div>
                 <div class="form-group" style="margin-bottom:0;">
                   <label>Быстрая линия сообщений (КБ)</label>
@@ -2194,10 +2203,12 @@ function renderCdnTables(silent=false){
   setIfIdle("cdnBannedIps", (s.banned_ips || []).join(", "));
   setIfIdle("cdnMediaThresholdMb", s.media_threshold_mb || 500);
   setIfIdle("cdnMediaSpeedLimitKbps", s.media_speed_limit_kbps || 1024);
+  setIfIdle("cdnDirectSpeedLimitKbps", s.direct_speed_limit_kbps || 0);
   setIfIdle("cdnMediaFastLaneKb", s.media_fast_lane_kb || 128);
   const setChkIfIdle = (id, val) => { const el = document.getElementById(id); if (el && activeEl !== el) el.checked = Boolean(val); };
   setChkIfIdle("cdnOnlyQuota", s.cdn_only_quota);
   setChkIfIdle("cdnMediaShaperEnabled", s.media_shaper_enabled);
+  setChkIfIdle("cdnMediaShaperCdnOnly", s.media_shaper_cdn_only !== false);
 
   const fullTbody = document.getElementById("cdnFullTableBody");
   if (fullTbody) {
@@ -2294,15 +2305,17 @@ async function saveCdnSettings(){
   const cdn_domains = rawCdnDomains.split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
   const cdn_only_quota = Boolean(document.getElementById("cdnOnlyQuota")?.checked);
   const media_shaper_enabled = Boolean(document.getElementById("cdnMediaShaperEnabled")?.checked);
+  const media_shaper_cdn_only = Boolean(document.getElementById("cdnMediaShaperCdnOnly")?.checked);
   const media_threshold_mb = parseInt(document.getElementById("cdnMediaThresholdMb")?.value || "500", 10);
   const media_speed_limit_kbps = parseInt(document.getElementById("cdnMediaSpeedLimitKbps")?.value || "1024", 10);
+  const direct_speed_limit_kbps = parseInt(document.getElementById("cdnDirectSpeedLimitKbps")?.value || "0", 10);
   const media_fast_lane_kb = parseInt(document.getElementById("cdnMediaFastLaneKb")?.value || "128", 10);
   if (max_chunk > 3800 && !confirm("Для Yandex CDN безопасный максимум — 3800 байт. Больше 3800 часто ломает CDN (414 URI Too Long). Продолжить?")) return;
   try{
     await api("api/cdn/settings", {
       method:"POST",
       headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({ max_chunk, real_ip_header, session_ttl_sec, default_quota_period, default_quota_bytes, banned_ips, cdn_domains, cdn_only_quota, media_shaper_enabled, media_threshold_mb, media_speed_limit_kbps, media_fast_lane_kb })
+      body: JSON.stringify({ max_chunk, real_ip_header, session_ttl_sec, default_quota_period, default_quota_bytes, banned_ips, cdn_domains, cdn_only_quota, media_shaper_enabled, media_shaper_cdn_only, media_threshold_mb, media_speed_limit_kbps, direct_speed_limit_kbps, media_fast_lane_kb })
     });
     showToast(default_quota_period === "unlimited" ? "Установлен Безлимит по умолчанию" : `Лимит по умолчанию сохранён: ${formatBytes(default_quota_bytes)} / ${formatPeriodLabel(default_quota_period)}`);
     await Promise.all([loadCdn(), loadProfiles()]);
@@ -3809,8 +3822,8 @@ function initAutoSave(){
   bindAutoSave([
     "cdnDefaultQuotaPeriod", "cdnDefaultQuotaVal", "cdnDefaultQuotaUnit",
     "cdnMaxChunk", "cdnRealIpHeader", "cdnSessionTtl",
-    "cdnOnlyQuota", "cdnMediaShaperEnabled", "cdnMediaThresholdMb",
-    "cdnMediaSpeedLimitKbps", "cdnMediaFastLaneKb"
+    "cdnOnlyQuota", "cdnMediaShaperEnabled", "cdnMediaShaperCdnOnly", "cdnMediaThresholdMb",
+    "cdnMediaSpeedLimitKbps", "cdnDirectSpeedLimitKbps", "cdnMediaFastLaneKb"
   ], saveCdnSettings, 800);
 
   bindAutoSave([

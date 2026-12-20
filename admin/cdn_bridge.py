@@ -93,8 +93,10 @@ DEFAULT_SETTINGS = {
     "ip_quota_gb": 0.0,
     "cdn_only_quota": False,           # If True, enforce quota only on CDN-routed traffic
     "media_shaper_enabled": False,     # Shape heavy media/large files (> threshold MB) without delaying text messages
+    "media_shaper_cdn_only": True,     # By default shape ONLY CDN connections; Direct/WiFi runs at full speed
     "media_threshold_mb": 500,         # Threshold in MB before bulk media speed limit engages
-    "media_speed_limit_kbps": 1024,    # Speed limit in KB/s for heavy media once threshold exceeded
+    "media_speed_limit_kbps": 1024,    # Speed limit in KB/s for heavy media on CDN once threshold exceeded
+    "direct_speed_limit_kbps": 0,      # Optional speed limit in KB/s for Direct/WiFi (0 = unlimited / full speed)
     "media_fast_lane_kb": 128,         # Interactive burst allowance (KB) with 0 delay after idle gap
     "cdn_domains": [],                 # optional explicit CDN domains
     "banned_ips": [],
@@ -157,8 +159,10 @@ def load_settings():
                 SETTINGS["ip_quota_gb"] = round(SETTINGS["default_quota_bytes"] / (1024 ** 3), 4)
                 SETTINGS["cdn_only_quota"] = bool(raw.get("cdn_only_quota", False))
                 SETTINGS["media_shaper_enabled"] = bool(raw.get("media_shaper_enabled", False))
+                SETTINGS["media_shaper_cdn_only"] = bool(raw.get("media_shaper_cdn_only", True))
                 SETTINGS["media_threshold_mb"] = max(1, min(100000, int(raw.get("media_threshold_mb", 500) or 500)))
                 SETTINGS["media_speed_limit_kbps"] = max(32, min(100000, int(raw.get("media_speed_limit_kbps", 1024) or 1024)))
+                SETTINGS["direct_speed_limit_kbps"] = max(0, min(100000, int(raw.get("direct_speed_limit_kbps", 0) or 0)))
                 SETTINGS["media_fast_lane_kb"] = max(16, min(4096, int(raw.get("media_fast_lane_kb", 128) or 128)))
 
                 cdoms = raw.get("cdn_domains", [])
@@ -1009,17 +1013,28 @@ def apply_media_shaper(client_key, chunk_len):
     if not SETTINGS.get("media_shaper_enabled", False) or chunk_len <= 0 or not client_key:
         return
     thresh_bytes = max(1, int(SETTINGS.get("media_threshold_mb", 500))) * 1024 * 1024
-    rate_bps = max(32, int(SETTINGS.get("media_speed_limit_kbps", 1024))) * 1024.0
     fast_lane_bytes = max(16, int(SETTINGS.get("media_fast_lane_kb", 128))) * 1024
 
-    # Check if this device has crossed the heavy-media threshold (daily or continuous)
+    # Check if this device is CDN vs Direct/WiFi and has crossed the heavy-media threshold
     with STATS_LOCK:
         rec = CLIENT_STATS.get(client_key)
         if not rec:
             return
+        via_cdn = bool(rec.get("via_cdn", False))
         cur_day, cur_month = current_day_and_month()
         usage = _get_period_usage(rec, cur_day, cur_month)
         day_bytes = int(usage.get("day_used", 0))
+
+    if not via_cdn:
+        if SETTINGS.get("media_shaper_cdn_only", True):
+            return
+        dir_lim = int(SETTINGS.get("direct_speed_limit_kbps", 0) or 0)
+        if dir_lim <= 0:
+            return
+        rate_bps = max(32, dir_lim) * 1024.0
+    else:
+        rate_bps = max(32, int(SETTINGS.get("media_speed_limit_kbps", 1024))) * 1024.0
+
     if day_bytes < thresh_bytes:
         return
 
@@ -2519,8 +2534,10 @@ def build_stats_snapshot(period=""):
             "default_quota_period": SETTINGS["default_quota_period"],
             "cdn_only_quota": SETTINGS.get("cdn_only_quota", False),
             "media_shaper_enabled": SETTINGS.get("media_shaper_enabled", False),
+            "media_shaper_cdn_only": SETTINGS.get("media_shaper_cdn_only", True),
             "media_threshold_mb": SETTINGS.get("media_threshold_mb", 500),
             "media_speed_limit_kbps": SETTINGS.get("media_speed_limit_kbps", 1024),
+            "direct_speed_limit_kbps": SETTINGS.get("direct_speed_limit_kbps", 0),
             "media_fast_lane_kb": SETTINGS.get("media_fast_lane_kb", 128),
             "cdn_domains": SETTINGS["cdn_domains"],
             "banned_ips": SETTINGS["banned_ips"],
@@ -2610,10 +2627,14 @@ class AdminApiHandler(BaseHTTPRequestHandler):
                     SETTINGS["cdn_only_quota"] = bool(data["cdn_only_quota"])
                 if "media_shaper_enabled" in data:
                     SETTINGS["media_shaper_enabled"] = bool(data["media_shaper_enabled"])
+                if "media_shaper_cdn_only" in data:
+                    SETTINGS["media_shaper_cdn_only"] = bool(data["media_shaper_cdn_only"])
                 if "media_threshold_mb" in data:
                     SETTINGS["media_threshold_mb"] = max(1, min(100000, int(data["media_threshold_mb"] or 500)))
                 if "media_speed_limit_kbps" in data:
                     SETTINGS["media_speed_limit_kbps"] = max(32, min(100000, int(data["media_speed_limit_kbps"] or 1024)))
+                if "direct_speed_limit_kbps" in data:
+                    SETTINGS["direct_speed_limit_kbps"] = max(0, min(100000, int(data["direct_speed_limit_kbps"] or 0)))
                 if "media_fast_lane_kb" in data:
                     SETTINGS["media_fast_lane_kb"] = max(16, min(4096, int(data["media_fast_lane_kb"] or 128)))
                 if "cdn_domains" in data and isinstance(data["cdn_domains"], list):
