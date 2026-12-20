@@ -1555,6 +1555,17 @@ function fillClientDomainOptions(selected){
   const hosts=(state.profileHosts||[]).filter(h=>h&&h.host);
   const direct=hosts.find(h=>h.kind==="direct");
   const cdn=hosts.filter(h=>h.kind==="cdn");
+  const seenCdn = new Set(cdn.map(h=>h.host));
+  const extraCdn = [
+    ...((state.cdn && state.cdn.settings && state.cdn.settings.cdn_domains) || []),
+    ...((document.getElementById("cdnDomains")?.value || "").split(",").map(s=>s.trim().toLowerCase()).filter(Boolean))
+  ];
+  extraCdn.forEach(d => {
+    if (d && (!direct || d !== direct.host) && !seenCdn.has(d)) {
+      seenCdn.add(d);
+      cdn.push({ host: d, kind: "cdn", label: "CDN" });
+    }
+  });
   let html=`<option value="">Обычный${direct?` (${direct.host})`:""}</option>`;
   cdn.forEach(h=>{ html+=`<option value="${h.host}">CDN (${h.host})</option>`; });
   sel.innerHTML=html;
@@ -2294,7 +2305,7 @@ async function saveCdnSettings(){
       body: JSON.stringify({ max_chunk, real_ip_header, session_ttl_sec, default_quota_period, default_quota_bytes, banned_ips, cdn_domains, cdn_only_quota, media_shaper_enabled, media_threshold_mb, media_speed_limit_kbps, media_fast_lane_kb })
     });
     showToast(default_quota_period === "unlimited" ? "Установлен Безлимит по умолчанию" : `Лимит по умолчанию сохранён: ${formatBytes(default_quota_bytes)} / ${formatPeriodLabel(default_quota_period)}`);
-    loadCdn();
+    await Promise.all([loadCdn(), loadProfiles()]);
   }catch(err){ showToast("Ошибка: " + err.message); }
 }
 

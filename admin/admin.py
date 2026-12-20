@@ -329,22 +329,46 @@ def read_logs(lines=200, errors_only=False, source="all"):
 
 
 def load_cdn_domain_list():
+    domains = []
+    for path in ("/var/lib/tproxy-cdn-bridge/settings.json",):
+        try:
+            with open(path, encoding="utf-8") as stream:
+                data = json.load(stream)
+            for item in (data.get("cdn_domains") or []):
+                d = str(item).strip().lower()
+                if d and d not in domains:
+                    domains.append(d)
+        except Exception:
+            pass
     try:
-        with open("/var/lib/tproxy-cdn-bridge/settings.json", encoding="utf-8") as stream:
-            data = json.load(stream)
-        return [str(item).strip().lower() for item in (data.get("cdn_domains") or []) if str(item).strip()]
+        ok, res = query_cdn_bridge("/settings")
+        if ok and isinstance(res, dict):
+            s = res.get("settings") if isinstance(res.get("settings"), dict) else res
+            for item in (s.get("cdn_domains") or []):
+                d = str(item).strip().lower()
+                if d and d not in domains:
+                    domains.append(d)
     except Exception:
-        return []
+        pass
+    return domains
 
 
-def profile_host_choices():
+def profile_host_choices(extra_cdn_domains=None):
     default_host = (PUBLIC_HOSTNAME or "").strip().lower()
     result = []
+    seen = set()
     if default_host:
         result.append({"host": default_host, "kind": "direct", "label": "Обычный (напрямую)"})
-    for domain in load_cdn_domain_list():
-        if domain and domain != default_host:
+        seen.add(default_host)
+    all_cdn = list(load_cdn_domain_list())
+    for d in (extra_cdn_domains or []):
+        ds = str(d).strip().lower()
+        if ds and ds not in all_cdn:
+            all_cdn.append(ds)
+    for domain in all_cdn:
+        if domain and domain not in seen:
             result.append({"host": domain, "kind": "cdn", "label": "CDN"})
+            seen.add(domain)
     return result
 
 
@@ -2111,7 +2135,7 @@ class Handler(BaseHTTPRequestHandler):
             if cdn_ok and isinstance(cdn_stats, dict):
                 cdn_domains = cdn_stats.get("settings", {}).get("cdn_domains", []) or []
             cdn_host = str(cdn_domains[0]).strip() if cdn_domains else ""
-            host_choices = profile_host_choices()
+            host_choices = profile_host_choices(extra_cdn_domains=cdn_domains)
 
             enriched = []
             for p in profiles:
