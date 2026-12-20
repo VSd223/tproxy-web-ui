@@ -971,6 +971,19 @@ small{color:var(--text-faint);font-size:11px}
                 <label>Ссылка для кнопки «Подробнее» (опц.)</label>
                 <input type="text" id="pubStatusAdUrl" placeholder="https://t.me/...">
               </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label>Текст кнопки рекламы</label>
+                <input type="text" id="pubStatusAdBtnText" placeholder="Подробнее">
+              </div>
+            </div>
+
+            <div class="form-group">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+                <label style="margin:0;">Кнопки подключения к прокси (открываются сразу в приложении Telegram)</label>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="fillProxyButtonsFromProfiles()">Заполнить из моих профилей</button>
+              </div>
+              <textarea id="pubStatusProxyButtons" rows="3" placeholder="Подключиться (WiFi) | tg://webproxy?server=...&#10;Подключиться (CDN) | tg://webproxy?server=..." style="font-family:ui-monospace,monospace;font-size:12.5px;"></textarea>
+              <small>Формат: <code>Название кнопки | ссылка</code> (по одной на строку). Ссылки <code>t.me/...</code> автоматически переводятся в <code>tg://...</code>, чтобы открываться сразу в приложении Telegram.</small>
             </div>
 
             <div class="form-group">
@@ -2557,7 +2570,7 @@ async function loadPublicStatusSettings(){
     const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
     setChk("pubStatusEnabled", s.enabled !== false);
     setChk("pubStatusShowOnline", s.show_online_count !== false);
-    setChk("pubStatusShowLoad", s.show_server_load !== false);
+    setChk("pubStatusShowLoad", Boolean(s.show_server_load));
     setVal("pubStatusTitle", s.title || "");
     setVal("pubStatusSubtitle", s.subtitle || "");
     setVal("pubStatusStartedAt", s.started_at || "");
@@ -2566,9 +2579,22 @@ async function loadPublicStatusSettings(){
     setVal("pubStatusTgName", s.tg_channel_name || "Наш Telegram-канал");
     setVal("pubStatusAdTitle", s.ad_title || "Рекомендуем");
     setVal("pubStatusAdUrl", s.ad_url || "");
+    setVal("pubStatusAdBtnText", s.ad_btn_text || "Подробнее");
     setVal("pubStatusAdText", s.ad_text || "");
+    setVal("pubStatusProxyButtons", s.proxy_buttons || "");
     setVal("pubStatusHow", s.how_it_works || "");
   }catch(_){}
+}
+
+function fillProxyButtonsFromProfiles(){
+  const list = (state.profiles || []).filter(p => p.enabled !== false);
+  if (!list.length) return showToast("Нет активных профилей");
+  const lines = list.map(p => `Подключиться (${p.name}) | ${p.link_tg || p.link_https}`);
+  const el = document.getElementById("pubStatusProxyButtons");
+  if (el) {
+    el.value = lines.join("\n");
+    savePublicStatusSettings();
+  }
 }
 
 async function savePublicStatusSettings(){
@@ -2586,7 +2612,9 @@ async function savePublicStatusSettings(){
     tg_channel_name: getVal("pubStatusTgName"),
     ad_title: getVal("pubStatusAdTitle"),
     ad_url: getVal("pubStatusAdUrl"),
+    ad_btn_text: getVal("pubStatusAdBtnText"),
     ad_text: getVal("pubStatusAdText"),
+    proxy_buttons: getVal("pubStatusProxyButtons"),
     how_it_works: getVal("pubStatusHow")
   };
   try{
@@ -3849,7 +3877,7 @@ function initAutoSave(){
     "pubStatusEnabled", "pubStatusShowOnline", "pubStatusShowLoad",
     "pubStatusTitle", "pubStatusSubtitle", "pubStatusStartedAt",
     "pubStatusStability", "pubStatusTgUrl", "pubStatusTgName",
-    "pubStatusAdTitle", "pubStatusAdUrl", "pubStatusAdText", "pubStatusHow"
+    "pubStatusAdTitle", "pubStatusAdUrl", "pubStatusAdBtnText", "pubStatusAdText", "pubStatusProxyButtons", "pubStatusHow"
   ], savePublicStatusSettings, 800);
 }
 

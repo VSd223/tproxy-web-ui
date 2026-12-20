@@ -722,9 +722,11 @@ def load_public_status_settings():
         "ad_title": "Рекомендуем",
         "ad_text": "",
         "ad_url": "",
-        "how_it_works": "1. Подключение шифруется по TLS/WebProxy и проходит через CDN или прямой канал.\n2. Обычные сообщения и звонки идут по выделенной быстрой линии без задержек.\n3. При перегрузке или блокировке узел автоматически переключается на резервный маршрут.",
+        "ad_btn_text": "Подробнее",
+        "proxy_buttons": "",
+        "how_it_works": "1. Нажмите кнопку подключения выше — прокси сразу откроется в приложении Telegram.\n2. Обычные сообщения и звонки идут по выделенной быстрой линии без задержек.",
         "show_online_count": True,
-        "show_server_load": True
+        "show_server_load": False
     }
     try:
         if os.path.exists(PUBLIC_STATUS_FILE):
@@ -796,6 +798,8 @@ def build_public_status_payload():
         "ad_title": cfg.get("ad_title", "Рекомендуем"),
         "ad_text": cfg.get("ad_text", ""),
         "ad_url": cfg.get("ad_url", ""),
+        "ad_btn_text": cfg.get("ad_btn_text", "Подробнее"),
+        "proxy_buttons": cfg.get("proxy_buttons", ""),
         "how_it_works": cfg.get("how_it_works", ""),
         "updated_at": int(time.time())
     }
@@ -844,9 +848,13 @@ def render_public_status_html():
     </div>
     <div class="grid" id="stGrid">
       <div class="card"><div class="k">Держим сервер</div><div class="v" id="stUptime">—</div><div class="d" id="stStarted">Старт: —</div></div>
-      <div class="card" id="cardOnline"><div class="k">Подключено сейчас</div><div class="v" id="stOnline">—</div><div class="d" id="stSplit">CDN / Прямой</div></div>
+      <div class="card" id="cardOnline"><div class="k">Подключено сейчас</div><div class="v" id="stOnline">—</div><div class="d">Активных подключений</div></div>
       <div class="card"><div class="k">Стабильность</div><div class="v" id="stStab">99.9%</div><div class="d">Авто-переключение маршрутов</div></div>
-      <div class="card" id="cardLoad"><div class="k">Нагрузка узла</div><div class="v" id="stLoad">—</div><div class="d">CPU / RAM сервера</div></div>
+      <div class="card" id="cardLoad" style="display:none;"><div class="k">Нагрузка узла</div><div class="v" id="stLoad">—</div><div class="d">CPU / RAM сервера</div></div>
+    </div>
+    <div class="card sec" id="proxyBtnsCard" style="display:none;">
+      <h2>Быстрое подключение в Telegram</h2>
+      <div id="proxyBtnsWrap" style="display:flex;flex-wrap:wrap;gap:10px;"></div>
     </div>
     <div class="card sec" id="howCard">
       <h2>Как это работает</h2>
@@ -858,8 +866,8 @@ def render_public_status_html():
         <div style="font-size:15px;color:#fff;line-height:1.45;" id="adText"></div>
       </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
-        <a class="btn" id="tgBtn" href="#" target="_blank" rel="noopener" style="display:none;">Наш Telegram</a>
-        <a class="btn btn-sec" id="adBtn" href="#" target="_blank" rel="noopener" style="display:none;">Подробнее</a>
+        <a class="btn" id="tgBtn" href="#" style="display:none;">Наш Telegram</a>
+        <a class="btn btn-sec" id="adBtn" href="#" style="display:none;">Подробнее</a>
       </div>
     </div>
     <div class="foot">Обновляется автоматически каждые 10 секунд · <span id="stUpdated">—</span></div>
@@ -873,6 +881,35 @@ function fmtUptime(sec){
   if (d > 0) return `${d} дн. ${h} ч.`;
   if (h > 0) return `${h} ч. ${m} мин.`;
   return `${m} мин.`;
+}
+function toTgDeepLink(raw){
+  let u = String(raw || "").trim();
+  if (!u) return "";
+  if (u.startsWith("tg://")) return u;
+  if (u.startsWith("@")) return "tg://resolve?domain=" + encodeURIComponent(u.slice(1));
+  try {
+    const p = new URL(u);
+    if (p.hostname === "t.me" || p.hostname === "telegram.me" || p.hostname === "www.t.me") {
+      if (p.pathname === "/webproxy" || p.pathname === "/proxy") {
+        return "tg://" + p.pathname.slice(1) + p.search;
+      }
+      if (p.pathname.startsWith("/+")) {
+        return "tg://join?invite=" + encodeURIComponent(p.pathname.slice(2));
+      }
+      const dom = p.pathname.replace(/^\\/+|\\/+$/g, "").split("/")[0];
+      if (dom && dom !== "joinchat") return "tg://resolve?domain=" + encodeURIComponent(dom);
+      if (p.pathname.startsWith("/joinchat/")) return "tg://join?invite=" + encodeURIComponent(p.pathname.slice(10));
+    }
+  } catch(e){}
+  return u;
+}
+function applyBtnLink(el, rawUrl){
+  const href = toTgDeepLink(rawUrl);
+  if (!href){ el.style.display = "none"; return; }
+  el.style.display = "inline-flex";
+  el.href = href;
+  if (href.startsWith("tg://")){ el.removeAttribute("target"); el.removeAttribute("rel"); }
+  else { el.target = "_blank"; el.rel = "noopener"; }
 }
 async function refresh(){
   try{
@@ -891,13 +928,33 @@ async function refresh(){
     if (d.show_online_count){
       co.style.display = "";
       document.getElementById("stOnline").textContent = String(d.online_total ?? 0);
-      document.getElementById("stSplit").textContent = `CDN: ${d.online_cdn ?? 0} · Прямой: ${d.online_direct ?? 0}`;
     } else { co.style.display = "none"; }
     const cl = document.getElementById("cardLoad");
     if (d.show_server_load){
       cl.style.display = "";
       document.getElementById("stLoad").textContent = `${d.cpu_pct ?? 0}% / ${d.ram_pct ?? 0}%`;
     } else { cl.style.display = "none"; }
+
+    const pLines = String(d.proxy_buttons || "").split("\\n").map(s=>s.trim()).filter(Boolean);
+    const pCard = document.getElementById("proxyBtnsCard");
+    const pWrap = document.getElementById("proxyBtnsWrap");
+    pWrap.innerHTML = "";
+    let pCount = 0;
+    pLines.forEach(line => {
+      const parts = line.split("|");
+      const label = parts.length > 1 ? parts[0].trim() : "Подключить прокси";
+      const rawU = (parts.length > 1 ? parts.slice(1).join("|") : parts[0]).trim();
+      const deep = toTgDeepLink(rawU);
+      if (!deep) return;
+      const a = document.createElement("a");
+      a.className = "btn";
+      a.textContent = label || "Подключить прокси";
+      applyBtnLink(a, deep);
+      pWrap.appendChild(a);
+      pCount++;
+    });
+    pCard.style.display = pCount ? "" : "none";
+
     const lines = String(d.how_it_works || "").split("\\n").map(s=>s.trim()).filter(Boolean);
     document.getElementById("howCard").style.display = lines.length ? "" : "none";
     document.getElementById("stHow").innerHTML = lines.map(l=>`<div class="step"></div>`).join("");
@@ -907,9 +964,9 @@ async function refresh(){
     document.getElementById("adTitle").textContent = d.ad_title || "Наш канал и новости";
     document.getElementById("adText").textContent = d.ad_text || "Подписывайтесь на наш канал, чтобы получать актуальные ссылки и новости.";
     const tgBtn = document.getElementById("tgBtn");
-    if (d.tg_channel){ tgBtn.style.display = "inline-flex"; tgBtn.href = d.tg_channel; tgBtn.textContent = d.tg_channel_name || "Наш Telegram"; } else { tgBtn.style.display = "none"; }
+    if (d.tg_channel){ tgBtn.textContent = d.tg_channel_name || "Наш Telegram"; applyBtnLink(tgBtn, d.tg_channel); } else { tgBtn.style.display = "none"; }
     const adBtn = document.getElementById("adBtn");
-    if (d.ad_url){ adBtn.style.display = "inline-flex"; adBtn.href = d.ad_url; } else { adBtn.style.display = "none"; }
+    if (d.ad_url){ adBtn.textContent = d.ad_btn_text || "Подробнее"; applyBtnLink(adBtn, d.ad_url); } else { adBtn.style.display = "none"; }
     document.getElementById("stUpdated").textContent = new Date().toLocaleTimeString();
   }catch(e){}
 }
@@ -2563,7 +2620,7 @@ class Handler(BaseHTTPRequestHandler):
                 for k in ("enabled", "show_online_count", "show_server_load"):
                     if k in data:
                         cur[k] = bool(data[k])
-                for k in ("title", "subtitle", "started_at", "stability_pct", "tg_channel", "tg_channel_name", "ad_title", "ad_text", "ad_url", "how_it_works"):
+                for k in ("title", "subtitle", "started_at", "stability_pct", "tg_channel", "tg_channel_name", "ad_title", "ad_text", "ad_url", "ad_btn_text", "proxy_buttons", "how_it_works"):
                     if k in data:
                         cur[k] = str(data[k] or "").strip()
                 save_public_status_settings(cur)
