@@ -894,7 +894,7 @@ def begin_client_activity(
                 profile = boot.get("profile", "")
             if not client_host:
                 client_host = boot.get("host", "")
-            if boot.get("via_cdn"):
+            if boot.get("via_cdn") and (not client_host or client_host == boot.get("host", "")):
                 via_cdn = True
         if not profile:
             _, profs, _, _ = _load_tproxy_metadata()
