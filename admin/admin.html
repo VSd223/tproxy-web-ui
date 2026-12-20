@@ -982,8 +982,8 @@ small{color:var(--text-faint);font-size:11px}
                 <label style="margin:0;">Кнопки подключения к прокси (открываются сразу в приложении Telegram)</label>
                 <button type="button" class="btn btn-secondary btn-sm" onclick="fillProxyButtonsFromProfiles()">Заполнить из моих профилей</button>
               </div>
-              <textarea id="pubStatusProxyButtons" rows="3" placeholder="Подключиться (WiFi) | tg://webproxy?server=...&#10;Подключиться (CDN) | tg://webproxy?server=..." style="font-family:ui-monospace,monospace;font-size:12.5px;"></textarea>
-              <small>Формат: <code>Название кнопки | ссылка</code> (по одной на строку). Ссылки <code>t.me/...</code> автоматически переводятся в <code>tg://...</code>, чтобы открываться сразу в приложении Telegram.</small>
+              <textarea id="pubStatusProxyButtons" rows="3" placeholder="Прокси 1 https://t.me/webproxy?server=...&#10;Прокси 2 (CDN) https://t.me/webproxy?server=..." style="font-family:ui-monospace,monospace;font-size:12.5px;"></textarea>
+              <small>Формат: <code>Название ссылка</code> (или <code>Название | ссылка</code>). Ссылки <code>t.me/...</code> автоматически переводятся в <code>tg://...</code>, чтобы открываться сразу в приложении Telegram.</small>
             </div>
 
             <div class="form-group">
@@ -2589,7 +2589,7 @@ async function loadPublicStatusSettings(){
 function fillProxyButtonsFromProfiles(){
   const list = (state.profiles || []).filter(p => p.enabled !== false);
   if (!list.length) return showToast("Нет активных профилей");
-  const lines = list.map(p => `Подключиться (${p.name}) | ${p.link_tg || p.link_https}`);
+  const lines = list.map(p => `${p.name} ${p.link_tg || p.link_https}`);
   const el = document.getElementById("pubStatusProxyButtons");
   if (el) {
     el.value = lines.join("\n");

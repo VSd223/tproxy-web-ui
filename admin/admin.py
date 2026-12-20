@@ -941,14 +941,24 @@ async function refresh(){
     pWrap.innerHTML = "";
     let pCount = 0;
     pLines.forEach(line => {
-      const parts = line.split("|");
-      const label = parts.length > 1 ? parts[0].trim() : "Подключить прокси";
-      const rawU = (parts.length > 1 ? parts.slice(1).join("|") : parts[0]).trim();
+      let label = "Подключить прокси";
+      let rawU = line;
+      if (line.includes("|")) {
+        const parts = line.split("|");
+        label = parts[0].trim() || label;
+        rawU = parts.slice(1).join("|").trim();
+      } else {
+        const m = line.match(/^(.*?)\\s+((?:https?:\\/\\/|tg:\\/\\/)\\S+)$/i);
+        if (m) {
+          label = m[1].trim() || label;
+          rawU = m[2].trim();
+        }
+      }
       const deep = toTgDeepLink(rawU);
       if (!deep) return;
       const a = document.createElement("a");
       a.className = "btn";
-      a.textContent = label || "Подключить прокси";
+      a.textContent = label;
       applyBtnLink(a, deep);
       pWrap.appendChild(a);
       pCount++;
