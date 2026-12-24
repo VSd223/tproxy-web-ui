@@ -1706,8 +1706,8 @@ def query_cdn_bridge(endpoint="/stats", method="GET", payload=None):
         headers["Content-Type"] = "application/json; charset=utf-8"
     req = Request(url, data=body, headers=headers, method=method)
     try:
-        with urlopen(req, timeout=2.5) as resp:
-            raw = resp.read(2 * 1024 * 1024).decode("utf-8", "replace")
+        with urlopen(req, timeout=5.0) as resp:
+            raw = resp.read(32 * 1024 * 1024).decode("utf-8", "replace")
             return True, json.loads(raw)
     except Exception as exc:
         return False, {"ok": False, "error": str(exc)}
