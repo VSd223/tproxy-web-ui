@@ -903,8 +903,10 @@ small{color:var(--text-faint);font-size:11px}
               </div>
               <button class="btn btn-primary" onclick="saveRemoteAdTunnel(true)">Включить Xray-туннель с рекламой</button>
               <button class="btn btn-secondary" id="btnDisableRemoteAd" style="display:none;" onclick="saveRemoteAdTunnel(false)">Отключить туннель</button>
+              <button class="btn btn-secondary" id="btnMtprotoPing" onclick="runMtprotoPingTest()">⚡ Тест пинга MTProto</button>
             </div>
             <div id="remoteAdStatusHint" style="margin-top:10px;font-size:12.5px;color:var(--text-dim);"></div>
+            <div id="mtprotoPingResult" style="margin-top:8px;font-size:12.5px;color:var(--text-dim);"></div>
           </div>
 
           <div class="card">
@@ -2793,6 +2795,32 @@ async function saveRemoteAdTunnel(enabled){
     showToast(enabled ? "Xray-туннель рекламы включён и применён к профилям!" : "Удалённый туннель рекламы отключён");
     await Promise.all([loadPromoTag(), loadProfiles()]);
   }catch(err){ showToast("Ошибка: " + err.message); }
+}
+
+async function runMtprotoPingTest(){
+  const btn = document.getElementById("btnMtprotoPing");
+  const out = document.getElementById("mtprotoPingResult");
+  if (btn) btn.disabled = true;
+  if (out) out.innerHTML = `<span class="badge"><span class="dot"></span>Замеряю реальный MTProto-пинг (3 попытки)...</span>`;
+  try{
+    const res = await api("api/promo/ping", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({})
+    });
+    if (!res.ok) {
+      if (out) out.innerHTML = `<span class="badge badge-danger"><span class="dot"></span>Ошибка пинга (${escapeHtml(res.target || "")}): ${escapeHtml((res.errors || []).join("; ") || "timeout")}</span>`;
+      return;
+    }
+    const cls = res.avg_ms <= 160 ? "badge-success" : (res.avg_ms <= 400 ? "badge-warning" : "badge-danger");
+    const kind = res.mode === "mtproto_req_pq" ? "MTProto → Telegram DC" : "TCP";
+    const list = (res.samples_ms || []).map(x => `${x} мс`).join(" / ");
+    if (out) out.innerHTML = `<span class="badge ${cls}"><span class="dot"></span>${kind} (${escapeHtml(res.target)}): <b>${res.avg_ms} мс</b> средн. (мин ${res.min_ms} / макс ${res.max_ms}) · [${list}] · ${res.ok_count}/${res.total} OK</span>`;
+  }catch(err){
+    if (out) out.innerHTML = `<span class="badge badge-danger"><span class="dot"></span>Ошибка: ${escapeHtml(err.message)}</span>`;
+  }finally{
+    if (btn) btn.disabled = false;
+  }
 }
 
 function updatePromoBadge(tag){

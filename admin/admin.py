@@ -2483,6 +2483,85 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, {"ok": True, "remote_tunnel": load_remote_ad_tunnel()})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
+        elif path == "/api/promo/ping":
+            try:
+                data = self.body_json()
+                target = str(data.get("target", "")).strip()
+                rt = load_remote_ad_tunnel()
+                if not target:
+                    target = f"127.0.0.1:{REMOTE_AD_TUNNEL_PORT}" if rt.get("enabled") else (rt.get("remote_addr") or f"127.0.0.1:{MTPROXY_PORT}")
+                if ":" not in target:
+                    raise ValueError("Укажите цель в формате IP:PORT")
+                th, tp_s = target.rsplit(":", 1)
+                th = th.strip("[] ")
+                tp = int(tp_s)
+                profs = load_profiles_data()
+                sec_hex = ""
+                for p in profs:
+                    s = str(p.get("secret", "")).strip().lower()
+                    if s.startswith("dd") and len(s) == 34:
+                        s = s[2:]
+                    if len(s) == 32:
+                        sec_hex = s
+                        break
+                samples = []
+                errors = []
+                mode = "tcp"
+                try:
+                    import hashlib, struct
+                    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                    has_crypto = bool(sec_hex)
+                except Exception:
+                    has_crypto = False
+
+                for _ in range(3):
+                    t0 = time.monotonic()
+                    try:
+                        s = socket.create_connection((th, tp), timeout=4.0)
+                        if has_crypto:
+                            mode = "mtproto_req_pq"
+                            sec_b = bytes.fromhex(sec_hex)
+                            while True:
+                                rand = bytearray(os.urandom(64))
+                                if rand[0] == 0xef:
+                                    continue
+                                val = struct.unpack("<I", rand[:4])[0]
+                                if val in (0x44414548, 0x54534f50, 0x20544547, 0x4954504f, 0xeeeeeeee):
+                                    continue
+                                if rand[4:8] == b"\x00\x00\x00\x00":
+                                    continue
+                                break
+                            rand[56:60] = b"\xdd\xdd\xdd\xdd"
+                            enc_key = hashlib.sha256(bytes(rand[8:40]) + sec_b).digest()
+                            enc = Cipher(algorithms.AES(enc_key), modes.CTR(bytes(rand[40:56]))).encryptor()
+                            hdr = bytearray(enc.update(bytes(rand)))
+                            rand[56:64] = hdr[56:64]
+                            req_pq = b"\x00" * 8 + struct.pack("<qI", 1234567890123456, 20) + struct.pack("<I", 0xbe7e8ef1) + os.urandom(16)
+                            pkt = struct.pack("<I", len(req_pq)) + req_pq
+                            s.settimeout(4.0)
+                            s.sendall(bytes(rand) + enc.update(pkt))
+                            resp = s.recv(64)
+                            if not resp:
+                                raise RuntimeError("empty reply")
+                        samples.append(round((time.monotonic() - t0) * 1000.0, 1))
+                        s.close()
+                    except Exception as ex:
+                        errors.append(str(ex))
+                self.send_json(200, {
+                    "ok": len(samples) > 0,
+                    "target": target,
+                    "remote_addr": rt.get("remote_addr", ""),
+                    "mode": mode,
+                    "samples_ms": samples,
+                    "min_ms": min(samples) if samples else None,
+                    "avg_ms": round(sum(samples) / len(samples), 1) if samples else None,
+                    "max_ms": max(samples) if samples else None,
+                    "ok_count": len(samples),
+                    "total": 3,
+                    "errors": errors,
+                })
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
         elif path == "/api/promo/ssh_deploy":
             try:
                 data = self.body_json()
